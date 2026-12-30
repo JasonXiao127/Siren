@@ -83,7 +83,12 @@ flushSessions();
 
 if (!fs.existsSync(file)) throw new Error('FAIL: sessions.json not written');
 console.log('PASS: session persisted to', file);
-console.log('file mode bits (POSIX only):', (fs.statSync(file).mode & 0o777).toString(8));
+const persistedMode = fs.statSync(file).mode & 0o777;
+console.log('file mode bits (POSIX only):', persistedMode.toString(8));
+if (process.platform !== 'win32' && persistedMode !== 0o600) {
+  throw new Error(`FAIL: sessions.json mode is ${persistedMode.toString(8)}, expected 600`);
+}
+console.log('PASS: sessions.json is mode 0600');
 
 // The raw token must never hit disk; only its hash.
 const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));

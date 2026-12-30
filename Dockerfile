@@ -1,5 +1,5 @@
 # ---- Builder Stage ----
-FROM node:20-alpine AS builder
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS builder
 
 WORKDIR /app
 
@@ -8,9 +8,10 @@ COPY package.json package-lock.json* ./
 COPY client/package.json ./client/
 COPY server/package.json ./server/
 
-# Deterministic install from lockfile
-# (includes desktop devDeps like electron at build time; runner drops them)
-RUN npm ci
+# Deterministic install from lockfile, scoped to the web workspaces:
+# the Electron desktop deps (binary download incl. under QEMU) are never
+# needed to build the web image.
+RUN npm ci --workspace=@siren/client --workspace=@siren/server
 
 # Copy source code (desktop-only dirs excluded via .dockerignore)
 COPY client/ ./client/
@@ -26,7 +27,7 @@ RUN VITE_BASE_PATH=$BASE_PATH npm run build --workspace=@siren/client
 RUN npm run build --workspace=@siren/server
 
 # ---- Runner Stage ----
-FROM node:20-alpine AS runner
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runner
 
 WORKDIR /app
 
@@ -34,10 +35,6 @@ ENV NODE_ENV=production
 ENV PORT=8080
 ENV HOST=0.0.0.0
 ENV SIREN_DATA_DIR=/data
-# Must match the BASE_PATH build arg above. Override at run time only if the
-# client was built with the same value (VITE_BASE_PATH).
-ARG BASE_PATH=/
-ENV BASE_PATH=${BASE_PATH}
 # NOTE: SIREN_TOKEN is Electron-only — never set it here. Docker relies on the
 # session cookie; setting SIREN_TOKEN would 403 every browser /api call.
 
@@ -47,6 +44,12 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
 COPY --from=builder /app/server/package.json ./server/package.json
 RUN npm ci --omit=dev --workspace=@siren/server
+
+# Must match the BASE_PATH build arg above. Override at run time only if the
+# client was built with the same value (VITE_BASE_PATH). Declared after the
+# install so changing it doesn't bust the npm layer cache.
+ARG BASE_PATH=/
+ENV BASE_PATH=${BASE_PATH}
 
 # Copy compiled backend
 COPY --from=builder /app/server/dist ./dist

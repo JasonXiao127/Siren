@@ -19,8 +19,10 @@ import { buildTrackImageUrl } from '@/api/jellyfin';
 import { Artwork } from '@/components/common/Artwork';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/common/EmptyState';
+import { useEffect } from 'react';
 import { X, Trash2, ListMusic, Play } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { setQueueDragging } from '@/lib/queueDrag';
 
 interface RightSidebarProps {
   open: boolean;
@@ -66,8 +68,18 @@ function SortableTrack({ track, index, isCurrent, onRemove, onPlay }: SortableTr
       </div>
 
       <div
+        role="button"
+        tabIndex={0}
+        aria-label={`Play ${track.Name}`}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-3"
         onClick={() => onPlay(index)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget || e.repeat) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onPlay(index);
+          }
+        }}
       >
         <div className="relative">
           <Artwork
@@ -102,7 +114,9 @@ function SortableTrack({ track, index, isCurrent, onRemove, onPlay }: SortableTr
       <Button
         variant="ghost"
         size="icon"
-        className="h-7 w-7 opacity-0 transition-opacity group-hover:opacity-100"
+        aria-label="Remove from queue"
+        title="Remove from queue"
+        className="h-7 w-7 opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
         onClick={() => onRemove(index)}
       >
         <X className="h-3.5 w-3.5" />
@@ -126,7 +140,17 @@ export default function RightSidebar({ open }: RightSidebarProps) {
     })
   );
 
+  // The drag flag must never outlive the DndContext: unmounting mid-drag
+  // (panel closed, queue emptied by logout/clear, layout unmount) fires
+  // neither onDragEnd nor onDragCancel in dnd-kit, which would leave the
+  // global keyboard shortcuts permanently suppressed.
+  useEffect(() => () => setQueueDragging(false), []);
+  useEffect(() => {
+    if (!open || queue.length === 0) setQueueDragging(false);
+  }, [open, queue.length]);
+
   function handleDragEnd(event: DragEndEvent) {
+    setQueueDragging(false);
     const { active, over } = event;
     if (!over) return;
 
@@ -175,7 +199,9 @@ export default function RightSidebar({ open }: RightSidebarProps) {
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
+            onDragStart={() => setQueueDragging(true)}
             onDragEnd={handleDragEnd}
+            onDragCancel={() => setQueueDragging(false)}
           >
             <SortableContext
               items={queue.map((t, i) => `${t.Id}-${i}`)}

@@ -28,6 +28,16 @@ const queryClient = new QueryClient({
         code: detail.code,
         status: detail.status,
       });
+      // Auth failures are already handled by the axios interceptor (silent
+      // restore, or logout + redirect to /login) — toasting "Not
+      // authenticated" on top of the redirect is pure noise.
+      if (
+        detail.status === 401 ||
+        detail.code === 'NOT_AUTHENTICATED' ||
+        detail.code === 'UPSTREAM_UNAUTHORIZED'
+      ) {
+        return;
+      }
       const now = Date.now();
       if (message === lastToastMessage && now - lastToastAt < 2000) return;
       lastToastMessage = message;

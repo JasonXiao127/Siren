@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { usePlayerStore } from '@/store/playerStore';
 import { useAuthStore } from '@/store/authStore';
 import { withBase } from '@/lib/base';
+import { isQueueDragging } from '@/lib/queueDrag';
 import {
   buildAudioUrl,
   buildTrackImageUrl,
@@ -67,6 +68,14 @@ let loadGeneration = 0;
 let playSessionId: string | null = null;
 let lastProgressReportAt = 0;
 const PROGRESS_INTERVAL_MS = 15000;
+/** True once ReportPlaybackStart has been SENT for the current session
+ * (set synchronously at the report sites, before/outside play() settling;
+ * a rejected play() retires the session via stopPreviousPlayback, which
+ * sends the matching Stopped). A track loaded while paused (queue
+ * mutation) gets a session id at load time but must not report Start (or
+ * Progress/Stopped) until it actually plays. */
+let playStartSent = false;
+let lastVolumeReportAt = 0;
 
 function newPlaySessionId(): string {
   try {
@@ -112,16 +121,36 @@ function currentReportInfo(
 function stopPreviousPlayback(audio: HTMLAudioElement): void {
   const previousId = audio.dataset.currentTrackId;
   audio.dataset.currentTrackId = '';
-  if (previousId && playSessionId) {
+  // Only report Stopped for a session that actually started — a
+  // paused-loaded track never sent Start, so a Stopped would be bogus.
+  if (previousId && playSessionId && playStartSent) {
     const info = currentReportInfo(previousId, Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime);
     if (info) void reportPlaybackStopped(info);
   }
   playSessionId = null;
+  playStartSent = false;
+}
+
+/** Sends ReportPlaybackStart for the loaded session if it hasn't started
+ * yet (paused-load → user presses play). No-op once started. */
+function ensurePlaybackStarted(audio: HTMLAudioElement): void {
+  if (playStartSent) return;
+  const id = audio.dataset.currentTrackId;
+  if (!id || !playSessionId) return;
+  const info = currentReportInfo(id, currentTime, { isPaused: false });
+  // Only mark sent when a Start was actually dispatched (info is null when
+  // logged out — the flag must stay false so guards keep blocking).
+  if (info) {
+    void reportPlaybackStart(info);
+    playStartSent = true;
+  }
 }
 
 function reportProgressForCurrentAudio(audio: HTMLAudioElement, isPaused: boolean): void {
   const id = audio.dataset.currentTrackId;
-  if (!id || !playSessionId) return;
+  // Never report Progress for a session that never sent Start (paused-load
+  // from a queue mutation): Jellyfin would hold a phantom session.
+  if (!id || !playSessionId || !playStartSent) return;
   lastProgressReportAt = Date.now();
   const pos = Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime;
   const info = currentReportInfo(id, pos, { isPaused });
@@ -156,7 +185,7 @@ function getSharedAudio(): HTMLAudioElement {
 }
 
 function loadTrack(audio: HTMLAudioElement, forceReload = false) {
-  const { queue, currentIndex, setPlaying } = usePlayerStore.getState();
+  const { queue, currentIndex, isPlaying, setPlaying } = usePlayerStore.getState();
   const track = queue[currentIndex];
 
   // Skip reloading if this is already the loaded track (e.g. queue reorder,
@@ -178,6 +207,9 @@ function loadTrack(audio: HTMLAudioElement, forceReload = false) {
     audio.pause();
     audio.src = '';
     audio.load();
+    // Never leave a phantom isPlaying=true with nothing loaded (the UI
+    // would show Pause over a dead element until a double-toggle).
+    setPlaying(false);
     return;
   }
 
@@ -191,9 +223,27 @@ function loadTrack(audio: HTMLAudioElement, forceReload = false) {
   audio.src = url;
   audio.dataset.currentTrackId = track.Id;
   playSessionId = newPlaySessionId();
+  playStartSent = false;
   lastProgressReportAt = Date.now();
+  // Queue mutations while paused/stopped (remove current track, reorder,
+  // shuffle after end-of-queue) reach loadTrack with isPlaying=false.
+  // Load the source so Play is instant, but don't start audible playback
+  // or report Start — ensurePlaybackStarted fires on the eventual play.
+  // (Play-intent actions — playTrack/playQueue/next/… — set isPlaying=true
+  // in the same store update, so they take the playing path below.)
+  if (!isPlaying) {
+    playIntent = false;
+    // preload='none' won't fetch metadata until play() — load explicitly
+    // so duration/seek work while paused (abort errors from load() are
+    // already ignored by the error handler's code-1 guard).
+    audio.load();
+    return;
+  }
   const startInfo = currentReportInfo(track.Id, 0, { isPaused: false });
-  if (startInfo) void reportPlaybackStart(startInfo);
+  if (startInfo) {
+    void reportPlaybackStart(startInfo);
+    playStartSent = true;
+  }
   playIntent = true;
   audio.play().catch(() => {
     // Autoplay may be blocked; user will need to click play.
@@ -201,6 +251,10 @@ function loadTrack(audio: HTMLAudioElement, forceReload = false) {
     if (generation !== loadGeneration) return;
     playIntent = false;
     setPlaying(false);
+    // Start was already reported above but nothing sounded: retire the
+    // session (sends Stopped) so the server doesn't hold a phantom
+    // "playing" session, and the next Play reloads fresh.
+    stopPreviousPlayback(audio);
   });
 }
 
@@ -212,12 +266,9 @@ function attachAudioListeners(audio: HTMLAudioElement) {
     // spamming the server on every frame.
     const now = Date.now();
     if (playIntent && now - lastProgressReportAt >= PROGRESS_INTERVAL_MS) {
-      lastProgressReportAt = now;
-      const id = audio.dataset.currentTrackId;
-      if (id) {
-        const info = currentReportInfo(id, currentTime, { isPaused: false });
-        if (info) void reportPlaybackProgress(info);
-      }
+      // Route through the guarded helper (checks session started-ness);
+      // it also stamps lastProgressReportAt.
+      reportProgressForCurrentAudio(audio, false);
     }
     emitState();
   });
@@ -247,13 +298,17 @@ function attachAudioListeners(audio: HTMLAudioElement) {
       currentTime = 0;
       emitState();
       const startInfo = currentReportInfo(id, 0, { isPaused: false });
-      if (startInfo) void reportPlaybackStart(startInfo);
+      if (startInfo) {
+        void reportPlaybackStart(startInfo);
+        playStartSent = true;
+      }
       playIntent = true;
       const generation = ++loadGeneration;
       audio.play().catch(() => {
         if (generation !== loadGeneration) return;
         playIntent = false;
         setPlaying(false);
+        stopPreviousPlayback(audio);
       });
       return;
     }
@@ -270,10 +325,36 @@ function attachAudioListeners(audio: HTMLAudioElement) {
   // track in the queue fails (e.g. server unreachable).
   let consecutiveErrors = 0;
   audio.addEventListener('error', () => {
+    // Ignore aborts from our own load()/src swaps (pause + src='' + load()
+    // fires MEDIA_ERR_ABORTED on some engines) and errors with no loaded
+    // track — treating either as a track failure skips the wrong track.
+    if (!audio.dataset.currentTrackId) return;
+    if (audio.error?.code === 1) return;
+    // Paused (or paused-loaded, never started): retire silently. Auto-
+    // advancing via next() would set isPlaying=true and start the next
+    // track out of nowhere; the user never asked for playback. Pressing
+    // play afterwards reloads through the dataset-empty path.
+    if (!playIntent) {
+      stopPreviousPlayback(audio);
+      // The retired track's duration/clock would otherwise linger in the UI
+      // until the next loadTrack resets them.
+      currentTime = 0;
+      duration = 0;
+      emitState();
+      return;
+    }
     consecutiveErrors += 1;
     // Retire the failed session before advancing so it isn't left dangling.
     stopPreviousPlayback(audio);
-    const { setPlaying, next } = usePlayerStore.getState();
+    const { setPlaying, next, queue, currentIndex, repeatMode } = usePlayerStore.getState();
+    if (repeatMode === 'one' && currentIndex >= queue.length - 1) {
+      // Error-skip under repeat-one at the queue end stops (next() treats
+      // 'one' like 'off': only the natural-end handler loops it) — don't
+      // toast "skipping to next" when there is no next.
+      toast.error('Failed to play track — stopping');
+      setPlaying(false);
+      return;
+    }
     if (consecutiveErrors >= 3) {
       toast.error('Multiple tracks failed to play — stopping');
       setPlaying(false);
@@ -322,7 +403,11 @@ function attachStoreSubscriptions() {
       state.queue !== prev.queue || state.currentIndex !== prev.currentIndex;
     const replayRequested = state.playNonce !== prev.playNonce;
     if (!trackChanged && !replayRequested) return;
-    loadTrack(sharedAudio, replayRequested && !trackChanged);
+    // forceReload on ANY nonce bump: playTrack under shuffle produces a new
+    // queue array (trackChanged=true) even when re-clicking the current
+    // track — gating on !trackChanged defeated the restart there. A
+    // different-track load is unaffected (same-Id skip never applied).
+    loadTrack(sharedAudio, replayRequested);
   });
 
   // End-of-queue stop (repeat off, user pressed Next on last track): retire
@@ -359,11 +444,14 @@ function attachStoreSubscriptions() {
         loadTrack(sharedAudio, true);
         return;
       }
+      ensurePlaybackStarted(sharedAudio);
       const generation = ++loadGeneration;
-      sharedAudio.play().catch(() => {
+      const audio = sharedAudio;
+      audio.play().catch(() => {
         if (generation !== loadGeneration) return;
         playIntent = false;
         usePlayerStore.getState().setPlaying(false);
+        stopPreviousPlayback(audio);
       });
     } else {
       sharedAudio.pause();
@@ -371,10 +459,17 @@ function attachStoreSubscriptions() {
   });
 
   // Volume control — push the new level so dashboard position/volume stays fresh.
+  // Throttled: the slider fires continuously while dragging, and reporting
+  // on every tick spams Progress POSTs. The level still applies locally
+  // immediately, and pause/next-progress reports carry the final value.
   usePlayerStore.subscribe((state, prev) => {
     if (!sharedAudio || state.volume === prev.volume) return;
     sharedAudio.volume = state.volume;
-    if (playIntent) reportProgressForCurrentAudio(sharedAudio, false);
+    const now = Date.now();
+    if (playIntent && now - lastVolumeReportAt >= 5000) {
+      lastVolumeReportAt = now;
+      reportProgressForCurrentAudio(sharedAudio, false);
+    }
   });
 
   // Best-effort Stopped on tab close/reload so dashboard "Now Playing"
@@ -383,7 +478,7 @@ function attachStoreSubscriptions() {
     try {
       const audio = sharedAudio;
       const id = audio?.dataset.currentTrackId;
-      if (!id || !playSessionId) return;
+      if (!id || !playSessionId || !playStartSent) return;
       const { userId } = useAuthStore.getState();
       if (!userId) return;
       const pos = audio && Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime;
@@ -447,18 +542,42 @@ function attachMediaSession() {
   usePlayerStore.subscribe(updateMetadata);
 
   navigator.mediaSession.setActionHandler('play', () => {
+    const audio = getSharedAudio();
+    if (!audio.dataset.currentTrackId) {
+      // Session retired (end-of-queue stop) or never loaded: flipping the
+      // store to playing makes the play/pause subscription reload the
+      // current track with a fresh reported session. Calling audio.play()
+      // here directly would replay the leftover src with no Start report.
+      // (If the store already says playing, that subscription won't fire
+      // on a no-change set — reload directly.)
+      if (usePlayerStore.getState().isPlaying) {
+        loadTrack(audio, true);
+      } else {
+        usePlayerStore.getState().setPlaying(true);
+      }
+      return;
+    }
     playIntent = true;
+    ensurePlaybackStarted(audio);
+    // Sync the store immediately rather than depending on the async
+    // 'play' event to flip isPlaying (it may never fire if already paused).
+    usePlayerStore.getState().setPlaying(true);
     const generation = ++loadGeneration;
-    getSharedAudio()
+    audio
       .play()
       .catch(() => {
         if (generation !== loadGeneration) return;
         playIntent = false;
         usePlayerStore.getState().setPlaying(false);
+        stopPreviousPlayback(audio);
       });
   });
   navigator.mediaSession.setActionHandler('pause', () => {
     playIntent = false;
+    // Sync the store immediately: relying on the async 'pause' event
+    // leaves isPlaying=true stuck when the element was already paused
+    // (no event fires), so the UI disagrees with reality until toggled twice.
+    usePlayerStore.getState().setPlaying(false);
     getSharedAudio().pause();
   });
   navigator.mediaSession.setActionHandler('nexttrack', () => usePlayerStore.getState().next());
@@ -467,12 +586,35 @@ function attachMediaSession() {
 
 function attachKeyboardShortcuts() {
   const handler = (e: KeyboardEvent) => {
-    // Don't trigger when typing in inputs or contenteditable elements
+    // Modified shortcuts are the browser's/OS's, never playback's.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    // Held-key auto-repeat: Space would machine-gun togglePlay (each flip
+    // restarting/stopping) and 'm' would strobe mute. Arrows deliberately
+    // repeat (hold-to-scrub).
+    if (e.repeat && (e.code === 'Space' || e.key === 'm' || e.key === 'M')) return;
+    // A dnd-kit keyboard drag owns the arrow keys (and Space) meanwhile.
+    if (isQueueDragging()) return;
+    // Don't trigger when typing in inputs or contenteditable elements,
+    // and let native controls keep their keys: Space/Enter activate a
+    // focused button/link (global Space would toggle play instead of the
+    // control), arrows drive selects, Radix sliders, and menus (global
+    // arrows would double-seek), and 'm' in a <select> jumps options.
     const target = e.target as HTMLElement;
     if (
       target.tagName === 'INPUT' ||
       target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
       target.isContentEditable
+    ) {
+      return;
+    }
+    const closest = (sel: string) => target.closest?.(sel) != null;
+    if (e.code === 'Space' && closest('button, a, [role="button"], [role="menuitem"], [role="tab"]')) {
+      return;
+    }
+    if (
+      (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+      closest('[role="slider"], [role="menu"], [role="listbox"]')
     ) {
       return;
     }
@@ -497,6 +639,9 @@ function attachKeyboardShortcuts() {
       emitState();
       reportProgressForCurrentAudio(audio, !audio.paused && playIntent ? false : true);
     } else if (e.key === 'm' || e.key === 'M') {
+      // Radix menus/listboxes use type-ahead: 'm' there must move focus,
+      // not toggle mute underneath the open menu.
+      if (closest('[role="menu"], [role="listbox"]')) return;
       setMuted(!muted);
     }
   };
@@ -528,9 +673,11 @@ export function useAudioPlayer() {
   const isMutedSnapshot = useSyncExternalStore(subscribeToState, () => muted);
 
   const seek = useCallback((time: number) => {
+    if (!Number.isFinite(time)) return;
+    const clamped = Math.max(0, time);
     const audio = getSharedAudio();
-    audio.currentTime = time;
-    currentTime = time;
+    audio.currentTime = clamped;
+    currentTime = clamped;
     emitState();
   }, []);
 
@@ -544,7 +691,7 @@ export function useAudioPlayer() {
     // A seek invalidates the server's last known position — report it
     // immediately rather than waiting for the next throttled tick.
     const id = getSharedAudio().dataset.currentTrackId;
-    if (id && playSessionId) {
+    if (id && playSessionId && playStartSent) {
       lastProgressReportAt = Date.now();
       const info = currentReportInfo(id, currentTime, { isPaused: !playIntent });
       if (info) void reportPlaybackProgress(info);

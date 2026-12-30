@@ -34,7 +34,11 @@ export function describeQueryErrorDetail(error: unknown): DescribedQueryError {
   }
   // No response at all — network failure, timeout, or CORS-style block.
   if (status === undefined) {
-    if (err?.code === 'ECONNABORTED' || err?.code === 'ERR_CANCELED') {
+    if (err?.code === 'ERR_CANCELED') {
+      // Cancelled (superseded query/unmount), not a timeout — label it so.
+      return { message: 'Request cancelled', code: err.code };
+    }
+    if (err?.code === 'ECONNABORTED') {
       return { message: 'Jellyfin server timed out — please try again', code: err.code };
     }
     if (typeof err?.message === 'string' && /network/i.test(err.message)) {

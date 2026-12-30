@@ -46,6 +46,15 @@ function spawnChild(command, args, options = {}) {
   });
   children.add(child);
   child.on('exit', (code) => children.delete(child));
+  // A spawn ENOENT emits 'error' (not 'exit'); without a listener it crashes
+  // the orchestrator with a stack. Shut down cleanly instead.
+  child.on('error', (err) => {
+    children.delete(child);
+    if (!shuttingDown) {
+      log('dev', `Failed to spawn ${command}: ${err.message} — shutting down`);
+      shutdown(1);
+    }
+  });
   return child;
 }
 
@@ -63,14 +72,28 @@ function pipeStdio(child, prefix) {
 function waitForUrl(url, timeoutMs = 30000) {
   const started = Date.now();
   return new Promise((resolve, reject) => {
+    // Settle-once: an 'error' racing a successful response must not spawn
+    // a zombie poller that keeps scheduling attempts after resolve.
+    let settled = false;
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const attempt = () => {
+      if (settled || shuttingDown) return;
       const req = http.get(url, (res) => {
         res.resume();
         const ok = !!res.statusCode && res.statusCode >= 200 && res.statusCode < 400;
         if (ok) {
-          resolve();
+          succeed();
         } else if (Date.now() - started > timeoutMs) {
-          reject(new Error(`Timed out waiting for ${url} (last status ${res.statusCode})`));
+          fail(new Error(`Timed out waiting for ${url} (last status ${res.statusCode})`));
         } else {
           setTimeout(attempt, 400);
         }
@@ -79,8 +102,9 @@ function waitForUrl(url, timeoutMs = 30000) {
       // orchestrator before Electron starts.
       req.setTimeout(5000, () => req.destroy(new Error('socket timeout')));
       req.on('error', () => {
+        if (settled) return;
         if (Date.now() - started > timeoutMs) {
-          reject(new Error(`Timed out waiting for ${url}`));
+          fail(new Error(`Timed out waiting for ${url}`));
         } else {
           setTimeout(attempt, 400);
         }
@@ -95,6 +119,10 @@ const commonBuild = {
   platform: 'node',
   format: 'cjs',
   target: 'node20',
+  // Anchor entry/outfile resolution to the repo root, not the caller's CWD
+  // (same fix as build-electron.mjs): `node /abs/scripts/dev.mjs` from a
+  // subdirectory otherwise fails to find the entry points.
+  absWorkingDir: rootDir,
   external: ['electron'],
   // Single source of truth for the version reported to Jellyfin.
   define: { 'process.env.SIREN_APP_VERSION': JSON.stringify(appVersion) },
@@ -107,6 +135,15 @@ const rebuildPlugin = {
   name: 'restart-electron',
   setup(build) {
     build.onEnd((result) => {
+      // logLevel is 'silent', so surface watch-mode failures here: without
+      // this an edit that breaks the bundle silently leaves stale Electron
+      // running and looks like the edit went live.
+      for (const problem of [...result.errors, ...result.warnings]) {
+        const loc = problem.location
+          ? `${problem.location.file}:${problem.location.line}:${problem.location.column}: `
+          : '';
+        log('esbuild', `${loc}${problem.text}`);
+      }
       if (result.errors.length === 0) onRebuildCallback();
     });
   },
@@ -153,32 +190,71 @@ async function main() {
   await Promise.all([mainCtx.watch(), serverCtx.watch()]);
   log('esbuild', 'watching electron/main.ts + server/src/child.ts');
 
-  // Debounced Electron restart on rebuild.
+  // Debounced Electron restart on rebuild. A rebuild that lands while a
+  // restart is already in flight must not be dropped (the old code returned
+  // early on `!electronProc`, silently losing the edit): coalesce it into
+  // one follow-up restart.
   let restartTimer = null;
-  onRebuildCallback = () => {
-    if (shuttingDown || !electronProc) return;
-    clearTimeout(restartTimer);
-    restartTimer =     setTimeout(async () => {
-      restarting = true;
-      log('dev', 'Bundle changed — restarting Electron');
-      const proc = electronProc;
-      if (proc) {
-        // Invalidate this process's exit handler before killing it so a slow
-        // shutdown cannot tear down the replacement started below.
-        electronGeneration += 1;
-        electronProc = null;
-        killTree(proc);
-        await new Promise((resolve) => {
-          if (proc.exitCode !== null) return resolve();
-          proc.once('exit', resolve);
-          // Electron's own graceful quit allows up to 3s for the server
-          // child to flush; wait past that before replacing it.
-          setTimeout(resolve, 3500);
-        });
-      }
+  let restartInFlight = false;
+  let restartPending = false;
+  async function restartElectron() {
+    if (shuttingDown) return;
+    if (restartInFlight) {
+      restartPending = true;
+      return;
+    }
+    restartInFlight = true;
+    try {
+      do {
+        restartPending = false;
+        restarting = true;
+        log('dev', 'Bundle changed — restarting Electron');
+        const proc = electronProc;
+        if (proc) {
+          // Invalidate this process's exit handler before killing it so a slow
+          // shutdown cannot tear down the replacement started below.
+          electronGeneration += 1;
+          electronProc = null;
+          killTree(proc);
+          await new Promise((resolve) => {
+            if (proc.exitCode !== null) return resolve();
+            proc.once('exit', resolve);
+            // Electron's own graceful quit allows up to 3s for the server
+            // child to flush; if it hasn't exited by then, SIGKILL the tree
+            // so the replacement doesn't hit the single-instance lock (or a
+            // still-held port 5176) while the predecessor lives on.
+            setTimeout(async () => {
+              const killer = killTree(proc, 'SIGKILL');
+              // Windows: taskkill is async — await its delivery (bounded)
+              // so the replacement doesn't race the predecessor's
+              // single-instance lock / port 5176. POSIX kill is sync.
+              if (killer) {
+                await Promise.race([
+                  new Promise((done) => killer.once('exit', done)),
+                  new Promise((done) => setTimeout(done, 2000)),
+                ]);
+              }
+              resolve();
+            }, 3500);
+          });
+        }
+        restarting = false;
+        if (!shuttingDown) startElectron();
+      } while (restartPending && !shuttingDown);
+    } finally {
       restarting = false;
-      startElectron();
-    }, 300);
+      restartInFlight = false;
+    }
+  }
+  onRebuildCallback = () => {
+    if (shuttingDown) return;
+    if (restartInFlight) {
+      restartPending = true;
+      return;
+    }
+    if (!electronProc) return;
+    clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => void restartElectron(), 300);
   };
 
   // 2. Vite dev server. Spawned via cmd /c on Windows: avoids the DEP0190
@@ -209,13 +285,18 @@ async function main() {
 }
 
 function killTree(child, signal = 'SIGTERM') {
-  if (!child || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null) return null;
   if (process.platform === 'win32') {
     // child.kill() on Windows only terminates the direct process — a
     // shell:true spawn (npm.cmd → node/vite) leaves grandchildren running
     // and holding ports. taskkill /T takes the whole tree.
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-    return;
+    // SIGTERM first (plain /T lets apps flush/shut down gracefully);
+    // /F only when the caller escalates to SIGKILL. Returns the taskkill
+    // process so shutdown can await /F delivery before exiting (an
+    // unawaited spawn + immediate process.exit can orphan the tree).
+    const args = ['/pid', String(child.pid), '/T'];
+    if (signal === 'SIGKILL') args.push('/F');
+    return spawn('taskkill', args, { stdio: 'ignore' }).on('error', () => {});
   }
   try {
     // Negative PID signals the whole process group (spawnChild is detached).
@@ -246,12 +327,23 @@ async function shutdown(code) {
   while (children.size > 0 && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  const taskkills = [];
   for (const child of children) {
     try {
-      killTree(child, 'SIGKILL');
+      const killer = killTree(child, 'SIGKILL');
+      if (killer) taskkills.push(killer);
     } catch {
       // already gone
     }
+  }
+  // On Windows the /F taskkill spawns are async: await their completion
+  // (bounded) so process.exit can't orphan a still-living tree. POSIX
+  // kill was synchronous and produces no entries here.
+  if (taskkills.length > 0) {
+    await Promise.race([
+      Promise.all(taskkills.map((k) => new Promise((resolve) => k.once('exit', resolve)))),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
   }
   process.exit(code);
 }

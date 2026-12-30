@@ -40,6 +40,7 @@ interface PlayerState {
   stopRequestId: number;
   playTrack: (track: Track, queue: Track[]) => void;
   playQueue: (queue: Track[], startIndex?: number) => void;
+  playQueueAt: (queue: Track[], startIndex: number) => void;
   playSingle: (track: Track) => void;
   jumpTo: (index: number) => void;
   playShuffled: (queue: Track[]) => void;
@@ -51,7 +52,6 @@ interface PlayerState {
   setRepeatMode: (mode: RepeatMode) => void;
   removeFromQueue: (index: number) => void;
   clearQueue: () => void;
-  playNext: (track: Track) => void;
   reorderQueue: (fromIndex: number, toIndex: number) => void;
   setPlaying: (isPlaying: boolean) => void;
 }
@@ -69,17 +69,25 @@ function shuffleQueue(queue: Track[], currentIndex: number): Track[] {
     // No current track — shuffle the entire queue
     for (let i = shuffled.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      const held = shuffled[i]!;
+      shuffled[i] = shuffled[j]!;
+      shuffled[j] = held;
     }
     return shuffled;
   }
 
   const [currentTrack] = shuffled.splice(currentIndex, 1);
+  // Out-of-range index (shouldn't happen — callers maintain the invariant,
+  // but the types don't enforce it): the splice above removed nothing, so
+  // return the queue as-is rather than reinserting `undefined` as a track.
+  if (!currentTrack) return shuffled;
 
   // Fisher–Yates shuffle the rest
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    const held = shuffled[i]!;
+    shuffled[i] = shuffled[j]!;
+    shuffled[j] = held;
   }
 
   // Put the current track back at its original position
@@ -98,7 +106,9 @@ function shuffleEntireQueue(queue: Track[]): Track[] {
   const shuffled = [...queue];
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    const held = shuffled[i]!;
+    shuffled[i] = shuffled[j]!;
+    shuffled[j] = held;
   }
   return shuffled;
 }
@@ -138,12 +148,34 @@ export const usePlayerStore = create<PlayerState>()(
         })),
 
       /**
+       * Plays from a specific index, anchoring that entry even under
+       * shuffle (shuffleQueue keeps it in place) — unlike playQueue, which
+       * discards the index under shuffle. Index-based (not find-by-Id) so
+       * playlists containing the same song twice start at the clicked copy.
+       */
+      playQueueAt: (queue, startIndex) => {
+        if (!Number.isInteger(startIndex) || queue.length === 0 || startIndex < 0 || startIndex >= queue.length) return;
+        set((state) => ({
+          queue: state.shuffle ? shuffleQueue(queue, startIndex) : queue,
+          currentIndex: startIndex,
+          isPlaying: true,
+          playNonce: state.playNonce + 1,
+        }));
+      },
+
+      /**
        * Plays a single track by inserting it at the top of the queue
        * (right after the currently playing track) without clearing the
        * existing queue. Used for one-off plays from grids like Home.
        */
       playSingle: (track) =>
         set((state) => {
+          // Clicking the already-current track restarts it (nonce bump
+          // forces a reload) instead of inserting a duplicate copy that
+          // never restarts and accumulates on repeated clicks.
+          if (state.queue[state.currentIndex]?.Id === track.Id) {
+            return { isPlaying: true, playNonce: state.playNonce + 1 };
+          }
           const queue = [...state.queue];
           const insertAt = state.currentIndex + 1;
           queue.splice(insertAt, 0, track);
@@ -183,7 +215,7 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       next: () => {
-        const { queue, currentIndex, shuffle, repeatMode } = get();
+        const { queue, currentIndex, shuffle, repeatMode, playNonce } = get();
         if (queue.length === 0) return;
 
         // NOTE: no repeatMode === 'one' guard here — the audio hook handles
@@ -192,17 +224,23 @@ export const usePlayerStore = create<PlayerState>()(
         // error-skip), which must always advance.
 
         let nextIndex = currentIndex + 1;
+        let wrapped = false;
 
         if (nextIndex >= queue.length) {
           if (repeatMode === 'all') {
             // Queue wrapped around — reshuffle the entire queue so the loop
             // doesn't always replay the same head track when shuffle is on.
             nextIndex = 0;
+            wrapped = true;
             if (shuffle) {
               set({
                 queue: shuffleEntireQueue(queue),
                 currentIndex: nextIndex,
                 isPlaying: true,
+                // Single-track queue: index is unchanged by the wrap, so
+                // without a nonce bump the audio subscription sees no track
+                // change and never replays (deadlock with isPlaying=true).
+                playNonce: playNonce + 1,
               });
               return;
             }
@@ -215,7 +253,13 @@ export const usePlayerStore = create<PlayerState>()(
           }
         }
 
-        set({ currentIndex: nextIndex, isPlaying: true });
+        // Wrapped single-track (or same-index) case needs the nonce bump
+        // for the same reason as the shuffle branch above.
+        set({
+          currentIndex: nextIndex,
+          isPlaying: true,
+          ...(wrapped ? { playNonce: playNonce + 1 } : {}),
+        });
       },
 
       previous: () => {
@@ -244,7 +288,13 @@ export const usePlayerStore = create<PlayerState>()(
           return { isPlaying: !state.isPlaying };
         }),
 
-      setVolume: (volume) => set({ volume }),
+      // Clamp at the store boundary: a NaN/out-of-range volume throws on
+      // `audio.volume =` assignment downstream. Only slider callers today
+      // (range-guarded), but keep the invariant local.
+      setVolume: (volume) =>
+        set((state) => ({
+          volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : state.volume,
+        })),
 
       setShuffle: (shuffle) =>
         set((state) => {
@@ -276,18 +326,12 @@ export const usePlayerStore = create<PlayerState>()(
             currentIndex = Math.min(currentIndex, queue.length - 1);
           }
 
-          return { queue, currentIndex };
+          // Empty queue must not leave a phantom isPlaying=true (the Play
+          // button would show Pause forever — togglePlay no-ops on empty).
+          return { queue, currentIndex, isPlaying: queue.length === 0 ? false : state.isPlaying };
         }),
 
       clearQueue: () => set({ queue: [], currentIndex: -1, isPlaying: false }),
-
-      playNext: (track) =>
-        set((state) => {
-          const queue = [...state.queue];
-          const insertAt = state.currentIndex + 1;
-          queue.splice(insertAt, 0, track);
-          return { queue };
-        }),
 
       reorderQueue: (fromIndex, toIndex) =>
         set((state) => {
@@ -303,6 +347,7 @@ export const usePlayerStore = create<PlayerState>()(
 
           const queue = [...state.queue];
           const [moved] = queue.splice(fromIndex, 1);
+          if (!moved) return state;
           queue.splice(toIndex, 0, moved);
 
           let currentIndex = state.currentIndex;
@@ -326,6 +371,24 @@ export const usePlayerStore = create<PlayerState>()(
         shuffle: state.shuffle,
         repeatMode: state.repeatMode,
       }),
+      // Allowlist-merge: only the three persisted prefs, shape-validated.
+      // The default merge would let a tampered blob inject queue/isPlaying
+      // or wrong-typed values into the live store.
+      merge: (persisted, current) => {
+        const p = (persisted ?? {}) as Partial<PlayerState>;
+        return {
+          ...current,
+          volume:
+            typeof p.volume === 'number' && Number.isFinite(p.volume)
+              ? Math.min(1, Math.max(0, p.volume))
+              : current.volume,
+          shuffle: typeof p.shuffle === 'boolean' ? p.shuffle : current.shuffle,
+          repeatMode:
+            p.repeatMode === 'off' || p.repeatMode === 'all' || p.repeatMode === 'one'
+              ? p.repeatMode
+              : current.repeatMode,
+        };
+      },
     }
   )
 );

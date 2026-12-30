@@ -16,11 +16,11 @@ export default function AlbumView() {
   const userId = useAuthStore((state) => state.userId);
   const playQueue = usePlayerStore((state) => state.playQueue);
   const playShuffled = usePlayerStore((state) => state.playShuffled);
-  const playSingle = usePlayerStore((state) => state.playSingle);
+  const playTrack = usePlayerStore((state) => state.playTrack);
   const currentIndex = usePlayerStore((state) => state.currentIndex);
   const queue = usePlayerStore((state) => state.queue);
 
-  const { data: album } = useQuery({
+  const { data: album, isError: albumIsError } = useQuery({
     queryKey: ['album', userId, id],
     queryFn: () => getItem(userId, id!),
     enabled: !!userId && !!id,
@@ -46,7 +46,9 @@ export default function AlbumView() {
 
   function handlePlayTrack(index: number) {
     if (tracks) {
-      playSingle(tracks[index]);
+      // Play within the album's queue so Next continues through the album
+      // (playSingle inserted into the stale previous queue instead).
+      playTrack(tracks[index]!, tracks);
     }
   }
 
@@ -68,6 +70,9 @@ export default function AlbumView() {
             Album
           </p>
           <h1 className="text-4xl font-bold">{album?.Name || 'Album'}</h1>
+          {albumIsError && (
+            <p className="mt-1 text-sm text-destructive">Couldn't load album details</p>
+          )}
           <p className="mt-2 text-sm text-muted-foreground">
             {albumArtist || 'Unknown Artist'} · {tracks?.length || 0} songs
           </p>
@@ -133,11 +138,20 @@ export default function AlbumView() {
             return (
               <div
                 key={track.Id}
+                role="button"
+                tabIndex={0}
                 className={cn(
                   'group flex cursor-pointer items-center gap-4 rounded-md px-4 py-2 transition-colors',
                   isCurrent ? 'bg-secondary' : 'hover:bg-secondary/50'
                 )}
                 onClick={() => handlePlayTrack(index)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || e.repeat) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handlePlayTrack(index);
+                  }
+                }}
               >
                 <span className={cn('w-8 text-center text-sm tabular-nums', isCurrent ? 'text-primary' : 'text-muted-foreground')}>
                   {isCurrent ? (

@@ -20,6 +20,7 @@ import { loadSessions, flushSessions } from './session';
 interface ParentPort {
   postMessage(value: unknown): void;
   on(event: 'message', listener: (event: { data: unknown }) => void): void;
+  on(event: 'close', listener: () => void): void;
 }
 
 const parentPort: ParentPort | undefined = (process as unknown as {
@@ -65,6 +66,12 @@ parentPort?.on('message', (event) => {
     shutdown(0);
   }
 });
+
+// If the Electron main process dies hard (kill -9, crash), no 'quit' ever
+// arrives: without this the child orphans as a loopback server and its
+// later session flushes can overwrite a newer instance's sessions.json
+// with stale in-memory state.
+parentPort?.on('close', () => shutdown(0));
 
 process.on('SIGINT', () => shutdown(0));
 process.on('SIGTERM', () => shutdown(0));

@@ -11,6 +11,14 @@
 import { build, context } from 'esbuild';
 import { createRequire } from 'module';
 import { rmSync } from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+// Anchor all paths to the repo root: relative entries/outfiles (and the
+// prod recursive rmSync below) otherwise resolve against the caller's CWD,
+// deleting/writing the wrong dist-electron/ when run from a subdirectory.
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const fromRoot = (...parts) => path.join(rootDir, ...parts);
 
 const require = createRequire(import.meta.url);
 const { version: appVersion } = require('../package.json');
@@ -32,12 +40,14 @@ const common = {
 };
 
 const entries = [
-  { ...common, entryPoints: ['electron/main.ts'], outfile: 'dist-electron/main.cjs' },
-  { ...common, entryPoints: ['server/src/child.ts'], outfile: 'dist-electron/server.cjs' },
+  { ...common, entryPoints: [fromRoot('electron', 'main.ts')], outfile: fromRoot('dist-electron', 'main.cjs') },
+  { ...common, entryPoints: [fromRoot('server', 'src', 'child.ts')], outfile: fromRoot('dist-electron', 'server.cjs') },
 ];
 
 if (watch) {
   const contexts = await Promise.all(entries.map((entry) => context(entry)));
+  // Fail loudly on a broken initial build instead of watching a stale bundle.
+  await Promise.all(contexts.map((ctx) => ctx.rebuild()));
   await Promise.all(contexts.map((ctx) => ctx.watch()));
   console.log('[esbuild] watching for changes...');
 
@@ -49,6 +59,6 @@ if (watch) {
   // Production builds start from a clean slate: esbuild never deletes stale
   // outputs, so leftovers from dev/watch sessions (sourcemaps, removed
   // entries) would otherwise ship inside the packaged asar.
-  rmSync('dist-electron', { recursive: true, force: true });
+  rmSync(fromRoot('dist-electron'), { recursive: true, force: true });
   await Promise.all(entries.map((entry) => build(entry)));
 }

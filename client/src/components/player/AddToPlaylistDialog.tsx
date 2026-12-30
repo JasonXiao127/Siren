@@ -44,7 +44,7 @@ export default function AddToPlaylistDialog({
   // succession can both observe isAdding === false and create duplicates.
   const addingRef = useRef(false);
 
-  const { data: playlists } = useQuery({
+  const { data: playlists, isError: playlistsIsError, refetch: refetchPlaylists } = useQuery({
     queryKey: ['playlists', userId],
     queryFn: () => getPlaylists(userId!),
     enabled: !!userId && open,
@@ -139,7 +139,17 @@ export default function AddToPlaylistDialog({
             Playlists
           </p>
           <div className="max-h-56 space-y-1 overflow-y-auto">
-            {availablePlaylists.length === 0 ? (
+            {playlistsIsError ? (
+              <div className="py-2">
+                <p className="text-sm text-destructive">Couldn't load your playlists.</p>
+                <button
+                  onClick={() => void refetchPlaylists()}
+                  className="mt-1 rounded-full bg-secondary px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary/70"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : availablePlaylists.length === 0 ? (
               <p className="py-2 text-sm text-muted-foreground">
                 No playlists yet — create one below.
               </p>

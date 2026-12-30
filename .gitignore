@@ -10,8 +10,11 @@ release-new/
 
 # Environment files
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+
+# TypeScript incremental build info
+*.tsbuildinfo
 
 # IDE
 .vscode/

@@ -4,6 +4,9 @@
   "private": true,
   "description": "Siren backend — Express proxy and static file server",
   "main": "dist/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",

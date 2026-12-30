@@ -6,8 +6,8 @@ services:
     #   docker compose pull && docker compose up -d
     # If the GHCR package is private, run `docker login ghcr.io` first.
     # For a local source build, use docker-compose.build.yml (see README).
-    # To pin a release, change :latest to a version tag published by a v*
-    # release (the first tagged release after the GHCR switch).
+    # To pin a release, change :latest to a version tag (e.g. :1.1.8)
+    # published by a vX.Y.Z release.
     image: ghcr.io/jasonxiao127/siren:latest
     container_name: siren
     ports:
@@ -30,6 +30,14 @@ services:
       - BASE_PATH=${BASE_PATH:-/}
     volumes:
       - siren-data:/data
+    # Hardening: the app only writes to /data (sessions) and /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "const p=process.env.PORT||8080;const b=(process.env.BASE_PATH||'/').replace(/\\/+$/,'');fetch('http://localhost:'+p+b+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

@@ -247,8 +247,18 @@ function TrackGrid({
         return (
           <div
             key={track.Id}
+            role="button"
+            tabIndex={0}
+            aria-label={`Play ${track.Name}`}
             className="group cursor-pointer space-y-2 rounded-md p-3 transition-colors hover:bg-secondary/50"
             onClick={() => onPlayTrack(track)}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget || e.repeat) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onPlayTrack(track);
+              }
+            }}
           >
             <div className="relative">
               <Artwork
@@ -279,7 +289,13 @@ function TrackGrid({
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
+                <DropdownMenuContent
+                  align="end"
+                  // Portal clicks bubble through the React tree to the
+                  // card's onClick — stop them so menu padding clicks
+                  // don't start the track (item clicks already stop).
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <DropdownMenuItem
                     onClick={(e) => {
                       e.stopPropagation();

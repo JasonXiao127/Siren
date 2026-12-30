@@ -19,6 +19,10 @@ export const ErrorCode = {
   RATE_LIMITED: 'RATE_LIMITED',
   FORBIDDEN: 'FORBIDDEN',
   NOT_AUTHENTICATED: 'NOT_AUTHENTICATED',
+  BAD_REQUEST: 'BAD_REQUEST',
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+  NOT_FOUND: 'NOT_FOUND',
+  METHOD_NOT_ALLOWED: 'METHOD_NOT_ALLOWED',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -62,4 +66,16 @@ export interface LoginSuccessResponse {
 
 export interface RestoreRequest {
   token: string;
+}
+
+/** POST /auth/restore response. restoreToken is present only when the
+ * presented token was rotated (current-token match); the client must
+ * persist the replacement over the token it presented. */
+export interface RestoreSuccessResponse {
+  user: {
+    id: string;
+    name: string;
+  };
+  serverUrl: string;
+  restoreToken?: string;
 }

@@ -50,7 +50,8 @@ export default function PlayerBar({ onToggleQueue, queueOpen, onExpand }: Player
   const imageUrl = currentTrack ? buildTrackImageUrl(currentTrack, 100) : null;
 
   function handleVolumeChange(value: number[]) {
-    setVolume(value[0]);
+    const next = value[0];
+    if (next !== undefined) setVolume(next);
   }
 
   function handleMuteToggle() {
@@ -58,15 +59,26 @@ export default function PlayerBar({ onToggleQueue, queueOpen, onExpand }: Player
   }
 
   function handleSeek(value: number[]) {
-    seek(value[0]);
+    const next = value[0];
+    if (next !== undefined) seek(next);
   }
 
   return (
     <div className="flex h-full items-center gap-4 px-4">
       {/* Left: Track info — clicking this expands the player */}
       <div
+        role="button"
+        tabIndex={0}
+        aria-label="Expand player"
         className="flex w-64 cursor-pointer items-center gap-3 rounded transition-colors hover:bg-secondary/50"
         onClick={onExpand}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget || e.repeat) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onExpand();
+          }
+        }}
         title="Expand player"
       >
         <Artwork
@@ -136,7 +148,8 @@ export default function PlayerBar({ onToggleQueue, queueOpen, onExpand }: Player
             onClick={() => {
               const modes = ['off', 'all', 'one'] as const;
               const idx = modes.indexOf(repeatMode);
-              setRepeatMode(modes[(idx + 1) % modes.length]);
+              const next = modes[(idx + 1) % modes.length];
+              if (next) setRepeatMode(next);
             }}
             title={`Repeat: ${repeatMode}`}
           >

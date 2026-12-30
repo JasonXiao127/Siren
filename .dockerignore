@@ -1,12 +1,15 @@
-node_modules
+**/node_modules
 dist
 client/dist
 server/dist
 .git
 *.log
-.env
+**/.env*
 .DS_Store
 *.tsbuildinfo
+data/
+.openchamber
+.playwright-mcp
 Dockerfile*
 docker-compose*.yml
 .dockerignore

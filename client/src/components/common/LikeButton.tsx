@@ -24,10 +24,12 @@ export default function LikeButton({ itemId, isFavorite, className }: LikeButton
     setIsPending(true);
     try {
       await setFavorite(userId, itemId, !isFavorite);
-      // Invalidate favorites and any track lists that may show favorite state
+      // Invalidate favorites and any track lists that may show favorite state.
+      // Deliberately NOT ['playlists']: the playlist list carries no favorite
+      // state, and refetching it on every heart toggle re-runs the expensive
+      // unscoped recursive query the sidebar defers for cost.
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['favorites'] }),
-        queryClient.invalidateQueries({ queryKey: ['playlists'] }),
         queryClient.invalidateQueries({ queryKey: ['playlist'] }),
         queryClient.invalidateQueries({ queryKey: ['recently-added'] }),
         queryClient.invalidateQueries({ queryKey: ['recently-played'] }),
@@ -56,7 +58,7 @@ export default function LikeButton({ itemId, isFavorite, className }: LikeButton
         'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
         isFavorite
           ? 'text-primary'
-          : 'text-muted-foreground opacity-0 hover:text-foreground group-hover:opacity-100',
+          : 'text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100',
         className
       )}
       title={isFavorite ? 'Remove from Liked Songs' : 'Add to Liked Songs'}

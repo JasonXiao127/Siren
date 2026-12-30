@@ -48,7 +48,8 @@ export default function ExpandedPlayer({ open, onClose }: ExpandedPlayerProps) {
   const { currentTime, duration, isMuted, seek, startSeek, endSeek, toggleMute } = useAudioPlayer();
 
   function handleSeek(value: number[]) {
-    seek(value[0]);
+    const next = value[0];
+    if (next !== undefined) seek(next);
   }
 
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] : null;
@@ -74,6 +75,15 @@ export default function ExpandedPlayer({ open, onClose }: ExpandedPlayerProps) {
           : 'pointer-events-none translate-y-8 opacity-0'
       )}
       aria-hidden={!open}
+      // aria-hidden alone leaves every control tabbable while collapsed —
+      // keyboard users tab into an invisible overlay. inert removes the
+      // whole subtree from tab order (and AT) while closed. Set via ref:
+      // React 18's types (and renderer) don't know the inert prop.
+      ref={(el) => {
+        if (!el) return;
+        if (open) el.removeAttribute('inert');
+        else el.setAttribute('inert', '');
+      }}
     >
       {/* Header row: window drag strip + collapse. The row is a drag region
           (the TopBar's is disabled while this overlay is open); the button
@@ -147,7 +157,8 @@ export default function ExpandedPlayer({ open, onClose }: ExpandedPlayerProps) {
               onClick={() => {
                 const modes = ['off', 'all', 'one'] as const;
                 const idx = modes.indexOf(repeatMode);
-                setRepeatMode(modes[(idx + 1) % modes.length]);
+                const next = modes[(idx + 1) % modes.length];
+                if (next) setRepeatMode(next);
               }}
               title={`Repeat: ${repeatMode}`}
             >
@@ -190,7 +201,10 @@ export default function ExpandedPlayer({ open, onClose }: ExpandedPlayerProps) {
               value={[isMuted ? 0 : volume]}
               max={1}
               step={0.01}
-              onValueChange={(v) => setVolume(v[0])}
+              onValueChange={(v) => {
+                const next = v[0];
+                if (next !== undefined) setVolume(next);
+              }}
               className="w-40"
             />
           </div>
@@ -200,7 +214,10 @@ export default function ExpandedPlayer({ open, onClose }: ExpandedPlayerProps) {
             Landscape: fills bottom width with a top border.
             Portrait: fixed-width right panel with a left border. */}
         <div className="flex min-h-0 w-full flex-1 flex-col border-t border-border portrait:w-[320px] portrait:flex-none portrait:border-l portrait:border-t-0 portrait:md:w-[380px]">
-          <RightSidebar open />
+          {/* open={open}: when collapsed this renders null instead of a
+              second full queue list hidden inside the inert overlay (it
+              still renders when the expanded player is actually open). */}
+          <RightSidebar open={open} />
         </div>
       </div>
     </div>

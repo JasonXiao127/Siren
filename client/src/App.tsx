@@ -1,6 +1,6 @@
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/store/authStore';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { apiClient } from '@/api/client';
 import { restoreSession } from '@/api/jellyfin';
 import TopBar from '@/components/layout/TopBar';
@@ -29,6 +29,12 @@ function ProtectedLayout() {
   const [queueOpen, setQueueOpen] = useState(false);
   const [playerExpanded, setPlayerExpanded] = useState(false);
   const [validating, setValidating] = useState(true);
+  // The server rotates the restore token on every restore. Persisting the
+  // replacement changes `restoreToken`, which re-runs the boot effect; if
+  // the browser keeps rejecting the fresh cookie, each pass would restore
+  // (and rotate) again forever. One restore attempt per mount bounds it:
+  // a second failed probe falls through to a normal login.
+  const restoredRef = useRef(false);
 
   // Validate the httpOnly server session on boot. LocalStorage alone would
   // paint the authed shell with a dead cookie (flash + 401 storm). When the
@@ -82,23 +88,37 @@ function ProtectedLayout() {
         syncFromSession(res.data?.user, res.data?.serverUrl, res.data?.restoreToken);
       } catch (error) {
         if (!isUnauthorized(error)) return;
-        if (restoreToken) {
+        if (restoreToken && !restoredRef.current) {
+          restoredRef.current = true;
           try {
             const restored = await restoreSession(restoreToken);
             if (!cancelled && restored?.user && restored.serverUrl) {
               // Only write state when something actually changed. Re-setting
               // an identical user object would re-run this effect forever if
-              // the browser also rejects the freshly issued cookie.
+              // the browser also rejects the freshly issued cookie. The
+              // rotated token counts as a change (persist it or the next
+              // boot's restore presents a retired token) — restoredRef
+              // above bounds the loop if the cookie keeps being rejected.
+              // Fall back to the FRESHEST store token, not the captured
+              // one: the axios interceptor may have rotated it (and
+              // persisted the replacement) while this restore was in
+              // flight, and login() here would overwrite it with the old.
+              // If the store token changed during flight, that newer
+              // token wins over this response's token too.
+              const storeNow = useAuthStore.getState().restoreToken;
+              const nextToken =
+                storeNow !== restoreToken ? storeNow : (restored.restoreToken ?? storeNow);
               if (
                 restored.user.id !== userId ||
                 restored.user.name !== user?.name ||
-                restored.serverUrl !== serverUrl
+                restored.serverUrl !== serverUrl ||
+                nextToken !== restoreToken
               ) {
                 login(
                   restored.serverUrl,
                   restored.user.id,
                   restored.user,
-                  restoreToken
+                  nextToken
                 );
               }
               return;

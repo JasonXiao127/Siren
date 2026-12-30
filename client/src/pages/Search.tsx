@@ -1,4 +1,3 @@
-import { useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -14,6 +13,7 @@ import {
 } from '@/api/jellyfin';
 import { useMusicLibraryId } from '@/hooks/useMusicLibrary';
 import { describeQueryError } from '@/lib/queryError';
+import { beginPlayRequest, isLatestPlayRequest } from '@/lib/playRequest';
 import { Artwork } from '@/components/common/Artwork';
 import { LoadingSkeleton } from '@/components/common/LoadingSkeleton';
 import { EmptyState } from '@/components/common/EmptyState';
@@ -27,9 +27,9 @@ export default function Search() {
   const userId = useAuthStore((state) => state.userId);
   const playQueue = usePlayerStore((state) => state.playQueue);
   const playSingle = usePlayerStore((state) => state.playSingle);
-  // Only the most recent album-play request may start playback; a slow earlier
-  // fetch must not override the album the user clicked last.
-  const playRequestId = useRef(0);
+  // Only the most recent album-play request (app-wide, lib/playRequest)
+  // may start playback; a slow earlier fetch must not override the album
+  // the user clicked last.
   const { musicLibraryId, viewsReady } = useMusicLibraryId(userId);
 
   const { data: results, isLoading, isError, error, refetch } = useQuery({
@@ -43,16 +43,18 @@ export default function Search() {
   }
 
   async function handlePlayAlbum(albumId: string) {
-    const requestId = ++playRequestId.current;
+    const requestId = beginPlayRequest();
+    const requestUserId = userId;
     try {
       const tracks = await getAlbumTracks(userId, albumId);
-      if (requestId !== playRequestId.current) return;
+      if (!isLatestPlayRequest(requestId)) return;
+      if (useAuthStore.getState().userId !== requestUserId) return;
       if (tracks.length > 0) {
         playQueue(tracks, 0);
       }
     } catch (error) {
       console.error('Failed to load album tracks', error);
-      if (requestId === playRequestId.current) {
+      if (isLatestPlayRequest(requestId)) {
         toast.error('Could not load album tracks');
       }
     }
@@ -108,8 +110,18 @@ export default function Search() {
                   return (
                     <div
                       key={track.Id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Play ${track.Name}`}
                       className="group flex cursor-pointer items-center gap-4 rounded-md px-4 py-2 transition-colors hover:bg-secondary/50"
                       onClick={() => void handlePlayTrack(track)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget || e.repeat) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handlePlayTrack(track);
+                        }
+                      }}
                     >
                       <span className="w-8 text-center text-sm tabular-nums text-muted-foreground">
                         {index + 1}
@@ -153,7 +165,17 @@ export default function Search() {
                   return (
                     <div
                       key={album.Id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Open album ${album.Name}`}
                       className="group space-y-2 rounded-md p-3 transition-colors hover:bg-secondary/50"
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget || e.repeat) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          navigate(`/album/${album.Id}`);
+                        }
+                      }}
                     >
                       <div
                         className="relative cursor-pointer"
@@ -166,15 +188,17 @@ export default function Search() {
                           iconClassName="h-10 w-10"
                           fill="blur"
                         />
-                        <div
-                          className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-opacity group-hover:opacity-100"
+                        <button
+                          type="button"
+                          aria-label={`Play ${album.Name}`}
+                          className="absolute bottom-2 right-2 flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground opacity-0 shadow-lg transition-opacity focus-visible:opacity-100 group-hover:opacity-100"
                           onClick={(e) => {
                             e.stopPropagation();
                             void handlePlayAlbum(album.Id);
                           }}
                         >
                           <Play className="h-5 w-5 fill-current" />
-                        </div>
+                        </button>
                       </div>
                       <div
                         className="cursor-pointer"

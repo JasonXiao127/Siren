@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction, raw, json } from 'express';
 import axios, { AxiosError, AxiosResponse } from 'axios';
+import dns from 'dns';
 import rateLimit from 'express-rate-limit';
 import {
   ErrorCode,
@@ -13,8 +14,10 @@ import {
   createSession,
   deleteSession,
   ensureRestoreToken,
-  findSessionByRestoreToken,
+  matchRestoreToken,
+  rotateRestoreToken,
   getSession,
+  getBasePath,
   parseCookies,
   cookieOptions,
   cookieClearOptions,
@@ -70,6 +73,121 @@ function buildAuthorizationHeader(deviceId: string, token?: string): string {
 
 const BLOCKED_IPV4_RE = /^(169\.254\.|0\.)/;
 
+/** Extracts the embedded IPv4 from IPv4-mapped/compatible IPv6 forms
+ * (`::ffff:169.254.1.1`, `::ffff:a9fe:0101`), which Node's URL parser
+ * serializes in hex-pair form — the textual IPv4 checks would miss them. */
+function embeddedIpv4(host: string): string | null {
+  const dotted = host.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted?.[1]) return dotted[1];
+  const hex = host.match(/^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex?.[1] && hex[2]) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
+  return null;
+}
+
+/** True for link-local / unspecified textual addresses in any spelling. */
+function isBlockedAddress(host: string): boolean {
+  if (host === '::' || host === '0' || host === '0.0.0.0') return true;
+  if (BLOCKED_IPV4_RE.test(host)) return true;
+  // Full fe80::/10 range (fe80–febf), not just the fe80: prefix.
+  if (/^(fe[89ab][0-9a-f]*:)/.test(host)) return true;
+  const v4 = embeddedIpv4(host);
+  return v4 !== null && BLOCKED_IPV4_RE.test(v4);
+}
+
+/**
+ * Resolves the hostname and reports whether ANY record lands on a blocked
+ * address. Textual checks alone miss DNS rebinding (a name that resolves
+ * clean at login, then flips to 169.254.169.254). Checking per use — login
+ * and every proxy request — collapses that window to the resolve/connect
+ * race inside a single request. Resolution *errors* fail open (return
+ * false): the subsequent connection fails identically and surfaces as a
+ * proper unreachable error instead of a misleading blocked-URL error.
+ * IP literals skip DNS and are decided textually.
+ */
+/** Canonical compressed form via WHATWG URL serialization, so expanded
+ * spellings from the resolver (0:0:0:0:0:ffff:a9fe:0101) hit the same
+ * predicates as URL-parsed literals (::ffff:a9fe:101). */
+function canonicalAddress(address: string): string {
+  try {
+    return new URL(`http://[${address}]`).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return address.toLowerCase();
+  }
+}
+
+// Short-TTL cache of CLEAN resolutions only: image galleries otherwise pay
+// a getaddrinfo per request. Blocked results are never cached (a name that
+// turns bad must be seen immediately); the 5s window slightly widens the
+// rebind race that already exists between check and connect.
+const cleanDnsCache = new Map<string, number>();
+const CLEAN_DNS_CACHE_MS = 5000;
+
+async function resolvesToBlockedAddress(hostname: string, useCache = true): Promise<boolean> {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (/^[0-9a-f:.]+$/.test(host) && (host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host))) {
+    return isBlockedAddress(canonicalAddress(host));
+  }
+  if (useCache) {
+    const cachedUntil = cleanDnsCache.get(host);
+    if (cachedUntil !== undefined && cachedUntil > Date.now()) return false;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('dns lookup timed out')), 3000);
+      timer.unref?.();
+    });
+    const records = await Promise.race([
+      dns.promises.lookup(host, { all: true, verbatim: true }),
+      timeout,
+    ]);
+    const blocked = records.some((record) => isBlockedAddress(canonicalAddress(record.address)));
+    if (!blocked && useCache) {
+      // Bound growth: distinct hostnames (login endpoint is reachable by
+      // many IPs) would otherwise accumulate forever — expired entries are
+      // only overwritten when the same host recurs. Wholesale clear at a
+      // generous cap; entries are 5s hints, losing them costs one lookup.
+      if (cleanDnsCache.size > 512) cleanDnsCache.clear();
+      cleanDnsCache.set(host, Date.now() + CLEAN_DNS_CACHE_MS);
+    }
+    return blocked;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Best-effort Jellyfin token revocation. The persisted serverUrl is
+ * re-validated (textual + DNS) before use: rows come from disk, and the
+ * proxy validates per-request — revocation must not be the one path that
+ * POSTs a token to an arbitrary/unvalidated persisted URL (tampered row,
+ * or a name that flipped to a blocked address during a long-lived
+ * session). Never throws; failures are ignored (the token expires
+ * Jellyfin-side regardless).
+ */
+async function revokeJellyfinToken(serverUrl: string, deviceId: string, token: string): Promise<void> {
+  const validated = validateServerUrl(serverUrl);
+  if (!validated) return;
+  if (await resolvesToBlockedAddress(validated.hostname, false)) return;
+  try {
+    await axios.post(`${validated.toString().replace(/\/$/, '')}/Sessions/Logout`, {}, {
+      headers: { Authorization: buildAuthorizationHeader(deviceId, token) },
+      timeout: 5000,
+      maxRedirects: 0,
+      maxContentLength: 64 * 1024,
+      maxBodyLength: 64 * 1024,
+    });
+  } catch {
+    // Ignore — best effort only.
+  }
+}
+
 /** Same host:port and same scheme, or an http→https upgrade (never downgrade). */
 function isSameOriginOrUpgrade(base: URL, next: URL): boolean {
   if (base.host !== next.host) return false;
@@ -89,18 +207,12 @@ function validateServerUrl(serverUrl: string): URL | null {
       return null;
     }
     // Node's URL.hostname retains brackets for IPv6 literals ([fe80::1]).
-    // Strip them for the link-local check, and enforce the full fe80::/10
-    // range (fe80–febf), not just the fe80: prefix.
+    // Strip them, then apply the blocked-address predicate (link-local,
+    // unspecified, IPv4-mapped equivalents — bare "0" dials the wildcard
+    // but doesn't match /^0\./).
     const rawHost = url.hostname.toLowerCase();
     const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-    if (BLOCKED_IPV4_RE.test(host)) {
-      return null;
-    }
-    // Bare "0" (→ 0.0.0.0) doesn't match /^0\./ but dials the wildcard.
-    if (host === '0' || host === '0.0.0.0') {
-      return null;
-    }
-    if (/^(fe[89ab][0-9a-f]*:)/.test(host)) {
+    if (isBlockedAddress(host)) {
       return null;
     }
     return url;
@@ -148,18 +260,34 @@ router.post(
   loginLimiter,
   json({ limit: '10kb' }),
   async (req: Request, res: Response) => {
-    const { serverUrl, username, password, deviceId } = req.body as LoginRequest;
+    // req.body can be undefined/null if the JSON parser was skipped or a
+    // future parser change stops being strict — destructuring either inside
+    // an async handler throws before the try and, under Express 4, becomes
+    // an unhandled rejection that kills the process.
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as LoginRequest;
+    const { serverUrl, username, password, deviceId } = body;
 
-    if (!serverUrl || !username || !password || !deviceId) {
+    if (
+      typeof serverUrl !== 'string' || !serverUrl ||
+      typeof username !== 'string' || !username ||
+      typeof password !== 'string' || !password ||
+      typeof deviceId !== 'string' || !deviceId
+    ) {
       return sendError(res, 400, 'Missing required fields', ErrorCode.AUTH_MISSING_FIELDS);
     }
 
-    if (typeof deviceId !== 'string' || !DEVICE_ID_RE.test(deviceId)) {
+    if (!DEVICE_ID_RE.test(deviceId)) {
       return sendError(res, 400, 'Invalid device ID', ErrorCode.AUTH_BAD_DEVICE_ID);
     }
 
     const validatedUrl = validateServerUrl(serverUrl);
     if (!validatedUrl) {
+      return sendError(res, 400, 'Invalid server URL', ErrorCode.AUTH_BAD_URL);
+    }
+    // Login is rate-limited and low-frequency: skip the clean-cache so a
+    // name flipping to a blocked address right after a proxy-verified
+    // clean lookup is still caught here.
+    if (await resolvesToBlockedAddress(validatedUrl.hostname, false)) {
       return sendError(res, 400, 'Invalid server URL', ErrorCode.AUTH_BAD_URL);
     }
 
@@ -176,6 +304,13 @@ router.post(
             'Authorization': buildAuthorizationHeader(deviceId),
           },
           timeout: 10000,
+          // Never follow redirects on auth calls: axios would replay the
+          // POST (credentials included on 307/308) to an unvalidated
+          // target, bypassing validateServerUrl entirely. A 3xx here is
+          // an upstream error (502 via the catch below), not a login.
+          maxRedirects: 0,
+          maxContentLength: 256 * 1024,
+          maxBodyLength: 256 * 1024,
         }
       );
 
@@ -210,16 +345,7 @@ router.post(
       // re-login doesn't leave live tokens until Jellyfin-side expiry.
       // Best-effort, don't block login.
       for (const old of replaced) {
-        void axios
-          .post(
-            `${old.serverUrl}/Sessions/Logout`,
-            {},
-            {
-              headers: { Authorization: buildAuthorizationHeader(old.deviceId, old.token) },
-              timeout: 5000,
-            }
-          )
-          .catch(() => undefined);
+        void revokeJellyfinToken(old.serverUrl, old.deviceId, old.token);
       }
 
       // The renderer reaches us exclusively via the loopback server behind
@@ -266,6 +392,18 @@ router.post(
             ErrorCode.AUTH_SERVER_NOT_FOUND
           );
         }
+        if (status >= 300 && status < 400) {
+          // Redirects are never followed on auth calls (credential replay
+          // to unvalidated targets). Front doors that rely on a 307/308
+          // (http→https upgrade, slash normalization) need the final URL
+          // entered directly — say so instead of a generic server error.
+          return sendError(
+            res,
+            502,
+            'Server redirected the request — enter the final URL (after any redirect) instead',
+            ErrorCode.UPSTREAM_BAD_GATEWAY
+          );
+        }
         // Don't reflect arbitrary upstream statuses (may leak internals);
         // normalize to a generic bad-gateway.
         return sendError(
@@ -303,22 +441,32 @@ router.post(
   restoreLimiter,
   json({ limit: '2kb' }),
   (req: Request, res: Response) => {
-    const { token } = req.body as RestoreRequest;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as RestoreRequest;
+    const { token } = body;
     if (!token || typeof token !== 'string') {
       return sendError(res, 400, 'Missing restore token', ErrorCode.AUTH_MISSING_FIELDS);
     }
 
-    const session = findSessionByRestoreToken(token);
-    if (!session) {
+    const match = matchRestoreToken(token);
+    if (!match) {
       // Unknown, expired, or pre-restore-token session: the client must sign
       // in again. Deliberately identical for all causes (no oracle).
       return sendError(res, 401, 'Not authenticated', ErrorCode.AUTH_INVALID_RESTORE_TOKEN);
     }
+    const { session } = match;
 
     res.cookie(SESSION_COOKIE_NAME, session.id, cookieOptions(req.secure === true));
+    // Rotate on every successful restore: the presented token is retired
+    // (brief grace window for racing tabs) and the replacement goes back to
+    // the client, bounding replay of a leaked localStorage token. A match
+    // via the previous token inside the grace window does not rotate again
+    // and returns no token — the presenting client still holds the
+    // previous token, valid until the window closes.
+    const restoreToken = match.current ? rotateRestoreToken(session) : undefined;
     return res.json({
       user: { id: session.userId, name: session.userName },
       serverUrl: session.serverUrl,
+      ...(restoreToken ? { restoreToken } : {}),
     });
   }
 );
@@ -355,26 +503,27 @@ router.post('/auth/logout', async (req: Request, res: Response) => {
 
   if (session) {
     // Best-effort revocation of the Jellyfin access token so it can't be
-    // used after logout. Failures (server down, already revoked) are fine —
-    // the token expires on Jellyfin's side eventually regardless.
-    try {
-      await axios.post(
-        `${session.serverUrl}/Sessions/Logout`,
-        {},
-        {
-          headers: {
-            'Authorization': buildAuthorizationHeader(session.deviceId, session.token),
-          },
-          timeout: 5000,
-        }
-      );
-    } catch {
-      // Ignore — local session deletion proceeds either way.
-    }
+    // used after logout (re-validates the persisted URL first — see
+    // revokeJellyfinToken). Local deletion proceeds either way.
+    await revokeJellyfinToken(session.serverUrl, session.deviceId, session.token);
     deleteSession(session.id);
   }
 
-  res.clearCookie(SESSION_COOKIE_NAME, cookieClearOptions(req.secure === true));
+  // Only clear the cookie when THIS request actually terminated a live
+  // session. If the presented session was already gone (replaced by a
+  // re-login, expired), this request was dispatched with the OLD cookie
+  // and may complete AFTER the browser stored a NEW session cookie —
+  // clearing here would delete the fresh login's cookie. A stale cookie
+  // left by skipping is harmless: the next login overwrites same-name.
+  if (session) {
+    res.clearCookie(SESSION_COOKIE_NAME, cookieClearOptions(req.secure === true));
+    // Also clear the legacy Path=/ cookie from pre-BASE_PATH-cookie installs:
+    // under a subpath mount it would otherwise keep being sent (and, before
+    // parseCookies went first-wins, shadow the fresh cookie) until it aged out.
+    if (getBasePath() !== '/') {
+      res.clearCookie(SESSION_COOKIE_NAME, { ...cookieClearOptions(req.secure === true), path: '/' });
+    }
+  }
   res.json({ ok: true });
 });
 
@@ -494,12 +643,14 @@ async function sendUpstreamError(
 
 // ALL /api/proxy/:path(.*)?
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-// Cheap pre-parse auth gate: raw() would buffer up to 10mb before the
-// handler runs, so reject anonymous callers first to avoid unauthenticated
-// resource burn. Full session validation stays in-handler.
+// Pre-parse auth gate: raw() would buffer up to 10mb before the handler
+// runs, so reject callers whose session doesn't validate FIRST — checking
+// cookie presence alone let any `Cookie: siren-session=x` force 10 MiB of
+// unauthenticated buffering. getSession also prunes expired rows here.
 function proxyPreAuth(req: Request, res: Response, next: NextFunction): void {
   const sessionId = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME];
-  if (!sessionId) {
+  const session = sessionId ? getSession(sessionId) : null;
+  if (!session) {
     sendError(res, 401, 'Not authenticated', ErrorCode.NOT_AUTHENTICATED);
     return;
   }
@@ -511,7 +662,7 @@ router.all(
   raw({ type: '*/*', limit: '10mb' }),
   async (req: Request, res: Response) => {
   if (!PROXY_METHODS.has(req.method)) {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return sendError(res, 405, 'Method not allowed', ErrorCode.METHOD_NOT_ALLOWED);
   }
   // Resolve auth from the server-side session cookie ONLY. Never from query
   // params — that would leak the Jellyfin token into URLs, browser history,
@@ -532,11 +683,16 @@ router.all(
   const targetPath = pathStr.replace(/^\//, '');
 
   if (!targetPath) {
-    return res.status(404).json({ error: 'Not found' });
+    return sendError(res, 404, 'Not found', ErrorCode.NOT_FOUND);
   }
 
   const validatedUrl = validateServerUrl(serverUrl);
   if (!validatedUrl) {
+    return sendError(res, 403, 'Forbidden: invalid or blocked server URL', ErrorCode.FORBIDDEN);
+  }
+  // Re-check DNS on every request: a name that resolved clean at login can
+  // later rebind to a link-local/metadata address.
+  if (await resolvesToBlockedAddress(validatedUrl.hostname)) {
     return sendError(res, 403, 'Forbidden: invalid or blocked server URL', ErrorCode.FORBIDDEN);
   }
   const serverBasePath = validatedUrl.pathname.replace(/\/$/, '');
@@ -544,8 +700,16 @@ router.all(
   // Build target URL safely, preserving any base path of the server URL.
   // new URL(path, base) treats the base's final segment as a file, so a
   // server at https://host/jellyfin must resolve to https://host/jellyfin/Items/...
+  // An invalid absolute-URL targetPath (e.g. "http://[") throws here —
+  // catch it: this is an async handler under Express 4, so an uncaught
+  // throw is an unhandled rejection that kills the whole process.
   const baseUrl = validatedUrl.toString().replace(/\/$/, '') + '/';
-  const targetUrl = new URL(targetPath, baseUrl);
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(targetPath, baseUrl);
+  } catch {
+    return sendError(res, 403, 'Forbidden: invalid request path', ErrorCode.FORBIDDEN);
+  }
   // Pin the initial target to the Jellyfin origin: an absolute-URL targetPath
   // (https://evil/x, //evil/x) would otherwise discard baseUrl per WHATWG
   // and exfiltrate the Jellyfin token to an attacker host. Same check as
@@ -569,8 +733,17 @@ router.all(
   // strip ApiKey/api_key defensively so a stray param can't cause a
   // dual-auth 401 on Jellyfin 12+. Case-insensitive: URLSearchParams.delete
   // is case-sensitive, so normalize first.
-  const rawParams = new URLSearchParams(req.query as Record<string, string>);
-  const STRIP_PARAM_RE = /^(api[_-]?key|.*token|.*authorization|x-server-url)$/i;
+  // Parse the raw query string, not req.query: Express's qs parsing
+  // collapses repeated params (comma-joining) and turns bracketed keys
+  // into nested objects that would serialize as "[object Object]".
+  const rawQuery = req.originalUrl.includes('?')
+    ? req.originalUrl.slice(req.originalUrl.indexOf('?') + 1)
+    : '';
+  const rawParams = new URLSearchParams(rawQuery);
+  // Boundary-aware so legit params that merely contain a credential-ish
+  // substring (tokenCount, …) survive, while tokenId/access_token/apiKeyId
+  // style names are still stripped.
+  const STRIP_PARAM_RE = /api[_-]?key|access[_-]?token|token[_-]?id|(^|[_-])token([_-]|$)|authorization|x-server-url/i;
   const params = new URLSearchParams();
   for (const [key, value] of rawParams) {
     if (STRIP_PARAM_RE.test(key)) continue;
@@ -586,21 +759,37 @@ router.all(
   // upgrade, trailing-slash normalization) into a bodiless error response,
   // which broke every <img> and JSON call for such setups.
   const MAX_REDIRECTS = 5;
+  const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
   // Abort if upstream doesn't produce response headers within this window —
   // a hung Jellyfin connection would otherwise hold the socket forever. The
   // timer is cleared once headers arrive so long audio streams are untouched.
   const HEADER_TIMEOUT_MS = 20000;
   let currentUrl: URL = targetUrl;
   let response: AxiosResponse | null = null;
+  // Redirect method rewriting (RFC 9110 §15.4): 303 always becomes GET
+  // (except HEAD), 301/302 turn POST into GET; 307/308 preserve method and
+  // body. Replaying a POST body across a 302 could duplicate a
+  // non-idempotent Jellyfin operation (create playlist, favorite toggle).
+  let hopMethod = req.method;
+  // Actual bytes only: raw() leaves req.body as {} for bodyless requests,
+  // and forwarding that {} would synthesize a "{}" JSON body + Content-Type
+  // on empty POST/PUT/DELETE/OPTIONS upstream.
+  let hopHasBody = Buffer.isBuffer(req.body) && req.body.length > 0;
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const controller = new AbortController();
       const headerTimer = setTimeout(() => controller.abort(), HEADER_TIMEOUT_MS);
+      // Client disconnect before headers arrive aborts this hop instead of
+      // letting the redirect loop run on (bounded by the header timer, but
+      // up to 6 hops deep). Removed once headers land — aborting then
+      // would kill the response body mid-stream.
+      const abortOnClose = () => controller.abort();
+      res.once('close', abortOnClose);
       let hopResponse: AxiosResponse;
       try {
         hopResponse = await axios({
-          method: req.method,
+          method: hopMethod,
           url: currentUrl.toString(),
           responseType: 'stream',
           validateStatus: () => true,
@@ -616,25 +805,46 @@ router.all(
             // ERR_CONTENT_DECODING_FAILED. Ask Jellyfin for plain bytes; the
             // proxy forwards them unchanged.
             'Accept-Encoding': 'identity',
-            ...(req.headers['content-type'] ? { 'Content-Type': req.headers['content-type'] } : {}),
+            // Content-Type only when a body will actually be sent (same
+            // condition as `data` below): after a 301/302/303 rewrite to GET
+            // there is no body, and a stale Content-Type is sloppy (strict
+            // upstreams may reject a bodiless typed request). The explicit
+            // `false` also suppresses axios's own synthesized default
+            // (application/x-www-form-urlencoded on empty POSTs).
+            ...(req.headers['content-type'] && hopHasBody && hopMethod !== 'GET' && hopMethod !== 'HEAD'
+              ? { 'Content-Type': req.headers['content-type'] }
+              : { 'Content-Type': false }),
             ...(req.headers['range'] ? { 'Range': req.headers['range'] } : {}),
             ...(req.headers['if-none-match'] ? { 'If-None-Match': req.headers['if-none-match'] } : {}),
             ...(req.headers['if-modified-since'] ? { 'If-Modified-Since': req.headers['if-modified-since'] } : {}),
             ...(req.headers['if-range'] ? { 'If-Range': req.headers['if-range'] } : {}),
           },
-          data: req.method !== 'GET' && req.method !== 'HEAD' ? req.body : undefined,
+          // GET/HEAD bodies are never forwarded (pre-L1 behavior): no client
+          // caller sends them, and strict upstreams can RST on unread bodies.
+          data: hopHasBody && hopMethod !== 'GET' && hopMethod !== 'HEAD' ? req.body : undefined,
         });
       } finally {
         // Headers received (or the attempt failed) — never abort mid-stream.
         clearTimeout(headerTimer);
+        res.removeListener('close', abortOnClose);
       }
       response = hopResponse;
 
       const status = hopResponse.status;
       const location = hopResponse.headers.location;
-      const isRedirect = status >= 300 && status < 400 && !!location;
+      // Only true redirect statuses are followed: a 304 (or other 3xx) that
+      // happens to carry a Location header is a terminal response, not a
+      // redirect — following it would lose conditional-revalidation semantics.
+      const isRedirect = REDIRECT_STATUS.has(status) && !!location;
 
       if (!isRedirect) {
+        if (REDIRECT_STATUS.has(status)) {
+          // Redirect status WITHOUT a Location: nothing valid to follow or
+          // relay (relaying would forward a bodiless 3xx with no Location
+          // header — our forwarded headers exclude it — and break clients).
+          destroyStream(hopResponse.data);
+          return sendError(res, 502, 'Bad gateway: upstream redirect without a location', ErrorCode.UPSTREAM_BAD_GATEWAY);
+        }
         break;
       }
 
@@ -657,15 +867,37 @@ router.all(
       if (serverBasePath && !validatedNext.pathname.startsWith(serverBasePath + '/') && validatedNext.pathname !== serverBasePath) {
         return sendError(res, 502, 'Bad gateway: upstream redirect target blocked', ErrorCode.UPSTREAM_BAD_GATEWAY);
       }
+      // Re-run the DNS blocked-address check per hop (uncached: redirects
+      // are rare): the upstream controls inter-hop timing (up to the 20s
+      // header timeout each), so a name clean at request start can flip to
+      // a link-local/metadata address by the time a later hop connects.
+      // Without this, hops after the first bypass the rebinding check
+      // indefinitely.
+      if (await resolvesToBlockedAddress(validatedNext.hostname, false)) {
+        return sendError(res, 502, 'Bad gateway: upstream redirect target blocked', ErrorCode.UPSTREAM_BAD_GATEWAY);
+      }
+      if (status === 303 && hopMethod !== 'HEAD') {
+        hopMethod = 'GET';
+        hopHasBody = false;
+      } else if ((status === 301 || status === 302) && hopMethod === 'POST') {
+        hopMethod = 'GET';
+        hopHasBody = false;
+      }
       currentUrl = validatedNext;
     }
     // Still redirecting after MAX_REDIRECTS+1 fetches — don't relay a bodiless 3xx.
-    if (response && response.status >= 300 && response.status < 400) {
+    // Only true redirect statuses (with Location) count as exhausted: a
+    // terminal 304/204-style 3xx (e.g. conditional-request revalidation of
+    // proxied images/media) must be relayed as-is below, not 502'd.
+    if (response && REDIRECT_STATUS.has(response.status) && response.headers.location) {
       destroyStream(response.data);
       return sendError(res, 502, 'Bad gateway: too many redirects', ErrorCode.UPSTREAM_BAD_GATEWAY);
     }
   } catch (error) {
     if (res.headersSent || res.writableEnded) return;
+    // Client disconnected mid-hop (our abort-on-close fired): nothing
+    // sensible left to send — writing would throw/destroy downstream.
+    if (res.destroyed) return;
     const axiosError = error as AxiosError;
     if (
       axiosError.code === 'ERR_CANCELED' ||
@@ -676,10 +908,19 @@ router.all(
       return sendError(res, 504, 'Bad gateway: Jellyfin server timed out', ErrorCode.UPSTREAM_TIMEOUT);
     }
     if (axiosError.response) {
-      // Forward error status and body
+      // Forward error status and body. Nearly unreachable with
+      // validateStatus: () => true (HTTP errors don't throw), but guard
+      // the pipe the same way as the main path: source errors and client
+      // disconnects must destroy the upstream stream, not leak it.
       res.status(axiosError.response.status);
       if (axiosError.response.data && typeof (axiosError.response.data as { pipe?: unknown }).pipe === 'function') {
-        (axiosError.response.data as NodeJS.ReadableStream).pipe(res);
+        const data = axiosError.response.data as NodeJS.ReadableStream;
+        data.on('error', () => {
+          destroyStream(data);
+          if (!res.writableEnded) res.destroy();
+        });
+        res.on('close', () => destroyStream(data));
+        data.pipe(res);
       } else {
         res.json({ error: `Upstream error: ${axiosError.response.status}` });
       }
@@ -690,6 +931,15 @@ router.all(
 
   if (!response) {
     return sendError(res, 502, 'Bad gateway: could not reach Jellyfin server', ErrorCode.UPSTREAM_UNREACHABLE);
+  }
+
+  // Defensive: axios stream mode always yields a stream here, but the
+  // `.on`/`.pipe` tail below runs outside the redirect try — a non-stream
+  // payload would throw synchronously out of this async handler and kill
+  // the standalone process. Fail as a clean 502 instead.
+  if (!response.data || typeof (response.data as { on?: unknown }).on !== 'function') {
+    destroyStream(response.data);
+    return sendError(res, 502, 'Bad gateway: unexpected upstream response', ErrorCode.UPSTREAM_BAD_RESPONSE);
   }
 
   // Reserve bare 401 for "no/invalid Siren session" (handled above). An
@@ -729,6 +979,9 @@ router.all(
     'expires',
     'content-disposition',
     'content-encoding',
+    // Forwarded so the Vary merge below can preserve upstream values
+    // (e.g. Vary: Accept-Encoding) alongside Range/Cookie.
+    'vary',
   ];
 
   for (const header of headersToForward) {
@@ -748,7 +1001,7 @@ router.all(
   // shared cache must not serve one user's art to another). Force private
   // even if upstream sends public — Vary: Cookie backstops compliant caches
   // but the combination is contradictory.
-  if (/\/Items\/[^/]+\/Images\//.test(targetPath)) {
+  if (/^Items\/[^/]+\/Images\//.test(targetPath)) {
     res.setHeader('Cache-Control', 'private, max-age=86400');
   }
   // Authenticated responses vary on Cookie so shared caches don't mix users.

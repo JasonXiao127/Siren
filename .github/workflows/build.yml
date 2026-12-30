@@ -3,15 +3,65 @@ name: Build
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+    branches:
+      - main
+  pull_request:
   workflow_dispatch:
 
-# Release needs write access; everything else stays read-only.
+# Default to read-only; only the release job (creating the GitHub Release)
+# gets write, and the docker job gets packages:write. Checkout does not
+# persist credentials anywhere, so install-script code never runs with a
+# token in git config. Actions are pinned to full SHAs (Dependabot keeps
+# them current) so a moved major tag can't silently change CI code.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # Fast feedback on day-to-day commits: typecheck + web build only (the
+  # three-OS Electron matrix below is tag/dispatch-only).
+  ci:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      # --ignore-scripts: this job only typechecks (Electron types ship in
+      # the tarball) and web-builds (esbuild resolves its binary from the
+      # @esbuild/* optional dep) — verified empirically. Skipping install
+      # scripts keeps PR-triggered runs from executing dependency code.
+      # The build job below keeps full scripts: packaging needs Electron's
+      # postinstall binary download.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck (electron + server + client)
+        run: npm run typecheck
+
+      - name: Build web app
+        run: npm run build:web
+
   build:
+    # Tag pushes and manual dispatches. Note a dispatch FROM a tag is an
+    # artifact-only smoke build: release/docker below are gated to tag
+    # pushes (and dispatch-from-main for docker), so nothing publishes.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch'
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -25,12 +75,29 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 20
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
           cache: npm
+
+      # Installer names come from package.json while Docker tags come from
+      # the git tag — refuse to publish a release where they disagree
+      # (also rejects malformed/prerelease tags like v1.2.0-beta.1).
+      # After setup-node so it doesn't depend on the runner's preinstalled
+      # Node.
+      - name: Assert tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          PKG="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "$PKG" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $PKG"
+            exit 1
+          fi
 
       # Electron's postinstall downloads the platform binary. (The local
       # `allowScripts` package.json field is a wrapper feature plain npm
@@ -52,7 +119,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: siren-${{ matrix.os }}
           path: |
@@ -62,22 +129,31 @@ jobs:
             release/*.deb
             release/*.blockmap
           if-no-files-found: error
+          overwrite: true
+          # The release job consumes these within the same run and publishes
+          # to the GitHub Release; 14d is plenty (default would be 90d of
+          # installer-sized artifacts per tag and smoke dispatch).
+          retention-days: 14
 
   release:
-    # Manual workflow_dispatch runs build artifacts and the Docker publish,
-    # but does not create a GitHub Release.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Tag PUSHES only: a manual dispatch from an old tag must not overwrite
+    # that release (softprops defaults overwrite_files=true). To retry a
+    # failed release run, re-run its jobs from the original push run.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
 
       # Attach installers only — blockmaps are update-tooling noise without
       # an update server.
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             artifacts/*.exe
@@ -89,41 +165,72 @@ jobs:
   docker:
     # Tag pushes publish the release version; a manual run from main is useful
     # for publishing/refreshing :latest without cutting a new release.
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    # Dispatch from a tag is excluded on purpose: republishing an old tag
+    # would regress :latest to that old version.
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # Push to GitHub Container Registry with the built-in token, so there are
     # no registry secrets or extra accounts to manage.
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      # :latest must never regress: if an older tag's slow build matrix
+      # finishes after a newer tag already published, its docker job would
+      # otherwise push the older version as :latest. Only the newest tag
+      # (or a manual dispatch, latest-only by design) may move :latest.
+      # Fetch failure (e.g. repo later made private) degrades to skipping
+      # :latest for this push — the version tag still publishes.
+      - name: Determine latest-tag eligibility
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          PUBLISH_LATEST=false
+          NEWEST=""
+          if git fetch --tags --quiet origin 2>/dev/null; then
+            NEWEST=$(git tag --sort=-v:refname 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1)
+            if [ -n "$NEWEST" ] && [ "$GITHUB_REF_NAME" = "$NEWEST" ]; then
+              PUBLISH_LATEST=true
+            fi
+          fi
+          echo "PUBLISH_LATEST=$PUBLISH_LATEST" >> "$GITHUB_ENV"
+          echo "Newest tag: ${NEWEST:-unknown}; publish_latest=$PUBLISH_LATEST"
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       # GHCR only accepts lowercase image names; the repo is JasonXiao127/Siren.
       - name: Derive image name
         id: image
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # v* tag → pushes ghcr.io/<owner>/<repo>:<version> + :latest
+      # vX.Y.Z tag push → ghcr.io/<owner>/<repo>:<version>, plus :latest
+      # only when this tag is still the newest (see eligibility step).
+      # Manual dispatch from main publishes :latest only (semver yields
+      # nothing on a branch ref).
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ steps.image.outputs.name }}
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' || env.PUBLISH_LATEST == 'true' }}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64

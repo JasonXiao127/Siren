@@ -25,10 +25,15 @@ function isValidServerUrl(value: string): boolean {
  */
 function resolveServerUrl(protocol: Protocol, rawHost: string, rawPort: string): string {
   let value = rawHost.trim();
+  // Query/fragment/whitespace garbage (host?x=1) would otherwise produce a
+  // syntactically-valid-but-nonsense URL (port appended after the query).
+  // Return empty so the caller's validity check rejects it cleanly.
+  if (/[?#\s]/.test(value)) return '';
   let scheme = protocol;
   const schemeMatch = value.match(/^(https?):\/\//i);
-  if (schemeMatch) {
-    scheme = schemeMatch[1].toLowerCase() as Protocol;
+  const schemeCapture = schemeMatch?.[1];
+  if (schemeMatch && schemeCapture) {
+    scheme = schemeCapture.toLowerCase() as Protocol;
     value = value.slice(schemeMatch[0].length);
   }
 
@@ -40,8 +45,16 @@ function resolveServerUrl(protocol: Protocol, rawHost: string, rawPort: string):
   const hasPort =
     /^\[[^\]]+\]:\d+$/.test(authority) ||
     (!authority.startsWith('[') && /:\d+$/.test(authority));
-  if (!hasPort && rawPort.trim()) {
-    authority = `${authority}:${rawPort.trim()}`;
+  if (!hasPort) {
+    // Interpolate the CANONICAL integer, not the raw string: '1e3'/'0x50'
+    // pass Number() checks in the form validator but are invalid ports in
+    // a URL authority. Empty field means the documented default (8096) —
+    // omitting the port would silently target 80 and fail unreachable.
+    const trimmed = rawPort.trim();
+    const portNum = trimmed ? Number(trimmed) : 8096;
+    if (Number.isInteger(portNum)) {
+      authority = `${authority}:${portNum}`;
+    }
   }
 
   return `${scheme}://${authority}${path}`.replace(/\/+$/, '');
@@ -80,7 +93,8 @@ export default function Login() {
     setServerHost(value);
     // Keep the protocol selector in sync when someone pastes a full URL.
     const scheme = value.match(/^(https?):\/\//i);
-    if (scheme) setProtocol(scheme[1].toLowerCase() as Protocol);
+    const captured = scheme?.[1];
+    if (captured) setProtocol(captured.toLowerCase() as Protocol);
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -95,7 +109,9 @@ export default function Login() {
 
     const portValue = serverPort.trim();
     if (portValue) {
-      const port = Number(portValue);
+      // Digits only: Number() alone accepts '1e3'/'0x50', which are not
+      // valid URL ports (type=number inputs can still yield them).
+      const port = /^\d+$/.test(portValue) ? Number(portValue) : NaN;
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         toast.error('Enter a valid port (1–65535)');
         setLoading(false);
@@ -128,8 +144,22 @@ export default function Login() {
     try {
       const result = await apiLogin(serverUrl, username, password, deviceId);
       login(result.serverUrl, result.user.id, result.user, result.restoreToken);
+      // Validate `next` strictly: a leading slash isn't enough — decoded
+      // backslash/tab values (/%5cevil, /%09/evil) resolve protocol-relative
+      // under WHATWG URL rules and make navigate() throw cross-origin.
+      // Require an in-origin parse and no backslash/whitespace/control chars.
       const next = searchParams.get('next');
-      navigate(next && next.startsWith('/') && !next.startsWith('//') ? next : '/', { replace: true });
+      let destination = '/';
+      if (next && next.startsWith('/') && !next.startsWith('//') && !/[\\\s\x00-\x1f]/.test(next)) {
+        try {
+          if (new URL(next, window.location.origin).origin === window.location.origin) {
+            destination = next;
+          }
+        } catch {
+          // keep '/'
+        }
+      }
+      navigate(destination, { replace: true });
     } catch (error) {
       const response = (
         error as {
@@ -197,7 +227,6 @@ export default function Login() {
                 aria-label="Port"
                 value={serverPort}
                 onChange={(e) => setServerPort(e.target.value)}
-                required
                 className="w-24 text-center"
               />
             </div>

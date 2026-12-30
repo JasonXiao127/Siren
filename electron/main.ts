@@ -5,6 +5,7 @@ import {
   dialog,
   net,
   protocol,
+  session,
   shell,
   utilityProcess,
   type UtilityProcess,
@@ -65,6 +66,9 @@ let serverProcess: UtilityProcess | null = null;
 let serverPort: number | null = null;
 let serverToken = '';
 let quitting = false;
+/** True once the initial server child is up and the app:// handler is
+ * registered — only then may second-instance/activate create a window. */
+let booted = false;
 
 // Crash respawn backoff: doubles per consecutive failure, resets after 60s
 // of healthy uptime. Bounded — after MAX_RESPAWN_ATTEMPTS we surface an
@@ -97,13 +101,18 @@ function scheduleRespawn(): void {
   respawnTimer = setTimeout(() => {
     respawnTimer = null;
     respawnScheduled = false;
-    if (!quitting) {
+    if (!quitting && !serverProcess) {
       startServerChild().catch((err) => {
         console.error(err.message);
         // A fork() throw produces no child, so no exit event will schedule
         // the next attempt; a pre-ready exit is handled by the exit listener.
         if (!quitting && !serverProcess) scheduleRespawn();
       });
+    } else if (!quitting) {
+      // Unreachable today (serverProcess is null throughout the backoff
+      // window) — log rather than silently swallow the respawn so a future
+      // call-graph change surfaces instead of degrading to permanent 502s.
+      console.error('[siren] Respawn timer fired while a server child already exists — not forking a duplicate.');
     }
   }, delay);
 }
@@ -143,6 +152,21 @@ function startServerChild(): Promise<number> {
     };
     delete env.BASE_PATH;
     delete env.VITE_BASE_PATH;
+    // Strip every other deployment/launch-shell var the server must not
+    // inherit: NODE_OPTIONS can inject --require preloads into the utility
+    // child, and stray SIREN_*/TRUST_PROXY/PORT/HOST would silently
+    // reconfigure auth, binding, or proxy trust. The vars the child needs
+    // are set explicitly above/after this sweep.
+    delete env.NODE_OPTIONS;
+    delete env.TRUST_PROXY;
+    delete env.PORT;
+    delete env.HOST;
+    for (const key of Object.keys(env)) {
+      if (key.startsWith('SIREN_')) delete env[key];
+    }
+    env.SIREN_PORT = IS_DEV ? '5176' : '0';
+    env.SIREN_DATA_DIR = app.getPath('userData');
+    env.SIREN_LOG_FILE = path.join(app.getPath('userData'), 'logs', 'siren.log');
     if (IS_DEV) {
       // Dev skips the loopback token: the renderer talks to the server via
       // Vite's /api proxy, which can't know the per-launch token. Loopback
@@ -152,45 +176,64 @@ function startServerChild(): Promise<number> {
       env.SIREN_TOKEN = serverToken;
     }
 
+    // Capture this attempt's child: handlers must never mutate the globals
+    // (serverProcess/serverPort/healthySince) once a newer child has
+    // replaced this one, or a slow-killed predecessor's late exit would
+    // null the replacement's handles and schedule duplicate respawns.
+    let child: UtilityProcess | null = null;
     const timer = setTimeout(() => {
       settleReject(new Error('[siren] Server process failed to report ready within 10s'));
       // Kill the stuck child; its exit handler schedules the next attempt.
       try {
-        serverProcess?.kill();
+        child?.kill();
       } catch {
         // already gone
       }
     }, 10000);
 
     try {
-      serverProcess = utilityProcess.fork(path.join(__dirname, 'server.cjs'), [], {
+      child = utilityProcess.fork(path.join(__dirname, 'server.cjs'), [], {
         env,
         serviceName: 'siren-server',
       });
+      serverProcess = child;
     } catch (err) {
       clearTimeout(timer);
       settleReject(err instanceof Error ? err : new Error(String(err)));
       return;
     }
 
-    (serverProcess as unknown as NodeJS.EventEmitter).on(
+    (child as unknown as NodeJS.EventEmitter).on(
       'error',
       (type: string, location?: string, report?: string) => {
         settleReject(new Error(`[siren] Server process error (${type})${location ? ` at ${location}` : ''}${report ? `: ${report}` : ''}`));
+        // Expedite the exit the respawn path depends on (Electron emits
+        // exit after error, but there's no reason to wait for a wedged
+        // child to decide to die).
+        try {
+          child?.kill();
+        } catch {
+          // already gone
+        }
       }
     );
 
-    serverProcess.on('message', (msg: { type?: string; port?: number }) => {
+    child.on('message', (msg: { type?: string; port?: number }) => {
+      if (serverProcess !== child) return; // stale child — a newer one owns the globals
       if (msg?.type === 'ready' && typeof msg.port === 'number') {
         readyReceived = true;
         serverPort = msg.port;
         healthySince = Date.now();
-        respawnAttempts = 0;
+        // NOTE: respawnAttempts is intentionally NOT reset here. It resets
+        // only after 60s of healthy uptime (exit handler, wasHealthy) —
+        // resetting on every ready would make a ready-then-crash loop
+        // run forever at a 1s delay, never reaching the give-up cap.
         settleResolve(msg.port);
       }
     });
 
-    serverProcess.on('exit', (code) => {
+    child.on('exit', (code) => {
+      if (serverProcess !== child) return; // stale child — ignore entirely
       const wasHealthy = healthySince > 0 && Date.now() - healthySince > 60_000;
       serverPort = null;
       serverProcess = null;
@@ -251,7 +294,12 @@ async function forwardToServer(request: Request): Promise<Response> {
 }
 
 async function doForward(request: Request): Promise<Response> {
-  if (serverPort === null) {
+  // Snapshot the (port, token) pair up front: a respawn between reads
+  // would otherwise pair the old port with the new token. Today no await
+  // intervenes, but keep the invariant local and obvious.
+  const port = serverPort;
+  const token = serverToken;
+  if (port === null) {
     return new Response(JSON.stringify({ error: 'Siren server is restarting' }), {
       status: 502,
       headers: { 'Content-Type': 'application/json' },
@@ -284,15 +332,20 @@ async function doForward(request: Request): Promise<Response> {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
-  headers.set('X-Siren-Token', serverToken);
+  headers.set('X-Siren-Token', token);
 
-  const target = `http://127.0.0.1:${serverPort}${url.pathname}${url.search}`;
+  const target = `http://127.0.0.1:${port}${url.pathname}${url.search}`;
   // `duplex` is required by undici-style fetch when streaming a request body;
   // it isn't in TS's RequestInit yet.
   const init = {
     method: request.method,
     headers,
     redirect: 'manual',
+    // NOTE: no AbortSignal is forwarded — Electron's protocol handler
+    // constructs the request without one (its signal never fires), so
+    // renderer-abort propagation happens via response-body cancellation
+    // instead (protocol.ts bridges res.body; renderer disconnect cancels
+    // the pipe, the server's res-close handler tears down upstream).
     ...(request.method !== 'GET' && request.method !== 'HEAD'
       ? { body: request.body, duplex: 'half' }
       : {}),
@@ -357,6 +410,23 @@ function sameOrigin(a: string, b: string): boolean {
   }
 }
 
+/** Opens an http(s) URL in the user's browser. Parses instead of relying on
+ * a scheme prefix (embedded credentials like https://trusted@evil/ must not
+ * leak through), strips credentials, and swallows OS-handler failures so a
+ * broken default browser can't reject unhandled in the main process. */
+function openExternal(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+  parsed.username = '';
+  parsed.password = '';
+  shell.openExternal(parsed.href).catch(() => {});
+}
+
 function registerNavigationGuards(win: BrowserWindow): void {
   const allowedOrigin = IS_DEV ? DEV_SERVER_URL : APP_ORIGIN;
 
@@ -371,9 +441,7 @@ function registerNavigationGuards(win: BrowserWindow): void {
   // parsed hosts, NOT string prefixes (a startsWith check would admit
   // http://localhost:9999.evil.com).
   const handleExternal = (url: string): void => {
-    if (/^https?:/i.test(url)) {
-      shell.openExternal(url);
-    }
+    openExternal(url);
   };
   win.webContents.on('will-navigate', (event, url) => {
     if (guardUrl(url)) return;
@@ -390,7 +458,10 @@ function registerNavigationGuards(win: BrowserWindow): void {
   // Electron 43 types this as details-only (no positional url arg).
   (win.webContents as unknown as NodeJS.EventEmitter).on(
     'will-frame-navigate',
-    (details: { url: string; preventDefault: () => void }) => {
+    (details: { url: string; isMainFrame?: boolean; preventDefault: () => void }) => {
+      // Main-frame navigations are owned by will-navigate above; handling
+      // them here too would open the external URL twice.
+      if (details.isMainFrame) return;
       if (guardUrl(details.url)) return;
       details.preventDefault();
       handleExternal(details.url);
@@ -398,9 +469,7 @@ function registerNavigationGuards(win: BrowserWindow): void {
   );
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) {
-      shell.openExternal(url);
-    }
+    openExternal(url);
     return { action: 'deny' };
   });
 }
@@ -454,7 +523,7 @@ function createWindow(): void {
         },
       };
 
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1280,
     height: 840,
     minWidth: 940,
@@ -468,27 +537,54 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Electron 43 defaults are already the secure values; pin them so a
+      // future default change can't silently loosen the shell.
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
   });
 
+  mainWindow = win;
+
   if (IS_DEV) {
-    registerDevtoolsShortcut(mainWindow);
+    registerDevtoolsShortcut(win);
   }
 
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
-  registerNavigationGuards(mainWindow);
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  // Identity-checked: a stale window's handlers must never null/show a
+  // replacement window (only one window exists today, but keep it sound).
+  win.once('ready-to-show', () => {
+    if (mainWindow === win) win.show();
+  });
+  registerNavigationGuards(win);
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
   });
 
   const target = IS_DEV ? DEV_SERVER_URL : `${APP_ORIGIN}/`;
-  loadWithRetry(mainWindow, target);
+  loadWithRetry(win, target);
 }
 
 /** An unhandled loadURL rejection would crash the main process (Node's
  * default unhandled-rejection behavior), so failures are caught: one retry,
  * then a visible error instead of a silent death. */
 async function loadWithRetry(win: BrowserWindow, url: string): Promise<void> {
+  if (!IS_DEV) {
+    // Window (re)created while the server child is in respawn backoff:
+    // loading immediately would render the bridge's synthetic 502 body
+    // and stay stale after the server recovers. Wait (bounded) for the
+    // replacement child to report ready first. Initial boot is unaffected
+    // (serverPort is set before the first createWindow).
+    // No deadline: the give-up path in scheduleRespawn (dialog + exit) is
+    // the terminal UX for a permanently dead server, and it is driven by
+    // child exit events, not by this poll. Any finite deadline can be
+    // outrun by slow kill-exit latency across attempts, which would strand
+    // an invisible, never-loaded window (show:false, ready-to-show never
+    // fires) with no recovery path. Poll until ready, quitting, or destroyed.
+    while (serverPort === null && !quitting && !win.isDestroyed()) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    if (quitting || win.isDestroyed()) return;
+  }
   try {
     await win.loadURL(url);
     return;
@@ -500,7 +596,11 @@ async function loadWithRetry(win: BrowserWindow, url: string): Promise<void> {
     try {
       await win.loadURL(url);
     } catch (err) {
-      dialog.showErrorBox('Siren', `Failed to load the app UI:\n${String(err)}`);
+      // Re-check at dialog time: the window may have been destroyed (or
+      // quit requested) while the retry was in flight.
+      if (!quitting && !win.isDestroyed()) {
+        dialog.showErrorBox('Siren', `Failed to load the app UI:\n${String(err)}`);
+      }
     }
   }
 }
@@ -513,10 +613,23 @@ if (!gotLock) {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
+    } else if (booted) {
+      // macOS windowless-resident state (window closed, app running):
+      // relaunching must recreate the window, not silently do nothing.
+      createWindow();
     }
   });
 
   app.whenReady().then(async () => {
+    // Deny every permission request by default. Electron auto-approves
+    // permission requests when no handler is installed, so a compromised
+    // renderer would silently get media/clipboard-read/geolocation/etc.
+    // The client uses none of these APIs (no getUserMedia, Notification,
+    // or clipboard permission APIs), so deny-all breaks nothing.
+    session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+      callback(false);
+    });
+    session.defaultSession.setPermissionCheckHandler(() => false);
     try {
       await startServerChild();
     } catch (err) {
@@ -532,6 +645,7 @@ if (!gotLock) {
       return;
     }
     protocol.handle(APP_SCHEME, forwardToServer);
+    booted = true;
     createWindow();
 
     app.on('activate', () => {
@@ -539,8 +653,11 @@ if (!gotLock) {
     });
   });
 
+  // macOS convention: closing the last window leaves the app resident;
+  // the 'activate' handler above recreates the window on dock click.
+  // (Quitting on close there made that handler unreachable dead code.)
   app.on('window-all-closed', () => {
-    app.quit();
+    if (process.platform !== 'darwin') app.quit();
   });
 
   // Graceful shutdown: give the server child time to flush sessions and
@@ -557,10 +674,24 @@ if (!gotLock) {
     try {
       serverProcess.postMessage({ type: 'quit' });
     } catch {
+      try {
+        serverProcess?.kill();
+      } catch {
+        // already gone
+      }
       app.exit(0);
       return;
     }
-    const forceExit = setTimeout(() => app.exit(0), 3000);
+    const forceExit = setTimeout(() => {
+      // Hung child: kill it before exiting so no orphan loopback server
+      // survives the app (app.exit alone leaves the utility process behind).
+      try {
+        serverProcess?.kill();
+      } catch {
+        // already gone
+      }
+      app.exit(0);
+    }, 3000);
     serverProcess.once('exit', () => {
       clearTimeout(forceExit);
       app.quit();

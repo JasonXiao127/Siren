@@ -14,7 +14,7 @@ import LikeButton from '@/components/common/LikeButton';
 export default function Favorites() {
   const userId = useAuthStore((state) => state.userId);
   const playQueue = usePlayerStore((state) => state.playQueue);
-  const playSingle = usePlayerStore((state) => state.playSingle);
+  const playTrack = usePlayerStore((state) => state.playTrack);
   const currentIndex = usePlayerStore((state) => state.currentIndex);
   const queue = usePlayerStore((state) => state.queue);
 
@@ -34,7 +34,7 @@ export default function Favorites() {
 
   function handlePlayTrack(index: number) {
     if (tracks) {
-      playSingle(tracks[index]);
+      playTrack(tracks[index]!, tracks);
     }
   }
 
@@ -108,11 +108,20 @@ export default function Favorites() {
             return (
               <div
                 key={track.Id}
+                role="button"
+                tabIndex={0}
                 className={cn(
                   'group flex cursor-pointer items-center gap-4 rounded-md px-4 py-2 transition-colors',
                   isCurrent ? 'bg-secondary' : 'hover:bg-secondary/50'
                 )}
                 onClick={() => handlePlayTrack(index)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || e.repeat) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handlePlayTrack(index);
+                  }
+                }}
               >
                 <span className={cn('w-8 text-center text-sm tabular-nums', isCurrent ? 'text-primary' : 'text-muted-foreground')}>
                   {isCurrent ? (

@@ -31,21 +31,6 @@ export interface JellyfinItemsResponse {
   TotalRecordCount: number;
 }
 
-export interface JellyfinArtist {
-  Id: string;
-  Name: string;
-  ImageTags?: {
-    Primary?: string;
-    Thumb?: string;
-  };
-  [key: string]: unknown;
-}
-
-export interface JellyfinArtistsResponse {
-  Items: JellyfinArtist[];
-  TotalRecordCount: number;
-}
-
 export interface JellyfinView extends JellyfinItem {
   CollectionType?: string;
 }
@@ -96,8 +81,9 @@ export interface SessionResponse {
   };
   serverUrl: string;
   /**
-   * Only present when the server had to mint one for a session that predates
-   * restore tokens (e.g. a login created before an upgrade).
+   * Present when the server minted one for a session that predates restore
+   * tokens, or when /auth/restore rotated the presented token (the server
+   * rotates on every restore — persist the replacement).
    */
   restoreToken?: string;
 }
@@ -325,22 +311,6 @@ export async function removeTracksFromPlaylist(
       UserId: userId,
     },
   });
-}
-
-export async function getArtists(userId: string, parentId?: string | null): Promise<JellyfinArtist[]> {
-  // Jellyfin 12 marks GET /Artists obsolete ("Use GetPersons") — it still
-  // works, but Persons is the canonical path. PersonType values cover both
-  // solo artists and album artists; the response shape ({Items}) is the same.
-  const response = await apiClient.get<JellyfinArtistsResponse>('/proxy/Persons', {
-    params: {
-      userId,
-      personTypes: 'Artist,AlbumArtist',
-      Limit: 200,
-      EnableTotalRecordCount: false,
-      ...(parentId ? { ParentId: parentId } : {}),
-    },
-  });
-  return toArray(response.data?.Items);
 }
 
 export async function searchMusic(userId: string, query: string, parentId?: string | null): Promise<JellyfinItem[]> {

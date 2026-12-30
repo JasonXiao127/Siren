@@ -20,6 +20,36 @@ export interface Session {
    * simply require a normal login once.
    */
   restoreHash?: string;
+  /**
+   * Hash of the restore token replaced by the most recent rotation, kept
+   * valid for a short grace window so a second tab racing the same
+   * rotation isn't logged out. Cleared when the window passes.
+   */
+  prevRestoreHash?: string;
+  prevRestoreHashExpiresAt?: number;
+  /** Second grace slot: the token before prevRestoreHash, kept with its
+   * original expiry so two rapid rotations don't strand the middle token
+   * (a tab that stored it would otherwise be logged out at its next
+   * restore). */
+  prevPrevRestoreHash?: string;
+  prevPrevRestoreHashExpiresAt?: number;
+}
+
+/**
+ * Subpath base (Docker reverse-proxy support). `BASE_PATH=/siren` serves the
+ * UI + API under `/siren/`. Lives here (not app.ts) because the session
+ * cookie's Path must match it and routes/session shouldn't import the app
+ * assembly. Mirrors client getBasePath() (client/src/lib/base.ts).
+ */
+export function getBasePath(): string {
+  let base = (process.env.BASE_PATH || '/').trim();
+  if (!base.startsWith('/')) base = `/${base}`;
+  // Collapse leading slashes so odd inputs like '///siren' can't produce
+  // '//…' mounts.
+  base = base.replace(/^\/{2,}/, '/');
+  if (base.length > 1) base = base.replace(/\/+$/, '');
+  if (base === '') base = '/';
+  return base;
 }
 
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days sliding
@@ -99,10 +129,13 @@ function scheduleSave(): void {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     if (!dirty) return;
-    dirty = false;
     try {
       writeFileAtomic(serialize());
+      dirty = false;
     } catch (err) {
+      // Keep dirty set: the next mutation (or a shutdown flush) retries
+      // instead of silently losing the pending state. No immediate
+      // reschedule — a persistently failing disk would spin at 500ms.
       console.error('[siren] Failed to persist sessions:', err);
     }
   }, 500);
@@ -116,9 +149,16 @@ function scheduleSave(): void {
  * Jellyfin Authorization header, killing the request mid-flight. Reject the
  * whole row instead so the browser gets a clean 401 and can re-login.
  */
+const RESTORE_HASH_RE = /^[0-9a-f]{64}$/i;
+
 export function isUsableSession(value: unknown): value is Session {
   if (!value || typeof value !== 'object') return false;
   const session = value as Partial<Session>;
+  // Optional restore-hash fields, when present, must be well-formed hex
+  // digests: a malformed value (tampered/corrupt file) would otherwise
+  // throw inside Buffer.from during restore matching and brick restore
+  // for every session iterated after the bad row.
+  const hashOk = (v: unknown) => v === undefined || (typeof v === 'string' && RESTORE_HASH_RE.test(v));
   return (
     typeof session.id === 'string' &&
     session.id.length > 0 &&
@@ -132,7 +172,10 @@ export function isUsableSession(value: unknown): value is Session {
     session.userId.length > 0 &&
     typeof session.userName === 'string' &&
     session.userName.length > 0 &&
-    typeof session.createdAt === 'number'
+    typeof session.createdAt === 'number' &&
+    hashOk(session.restoreHash) &&
+    hashOk(session.prevRestoreHash) &&
+    hashOk(session.prevPrevRestoreHash)
   );
 }
 
@@ -189,10 +232,12 @@ export function flushSessions(): void {
     saveTimer = null;
   }
   if (!dirty) return;
-  dirty = false;
   try {
     writeFileAtomic(serialize());
+    dirty = false;
   } catch (err) {
+    // Leave dirty set: process 'exit' flush handlers call us again, which
+    // is the last-chance retry for state the debounce already dropped.
     console.error('[siren] Failed to flush sessions:', err);
   }
 }
@@ -265,7 +310,11 @@ export function createSession(data: Omit<Session, 'id' | 'createdAt' | 'bornAt' 
     .sort((a, b) => a.createdAt - b.createdAt);
   while (owned.length > MAX_SESSIONS_PER_USER) {
     const evicted = owned.shift();
-    if (!evicted || evicted.id === session.id) break;
+    // `continue` (not break) when the shifted row is the new session — can
+    // only happen after a backward wall-clock step makes it sort first.
+    // shift() already removed it from `owned`, so evict the next-oldest;
+    // the new session itself remains valid in the map either way.
+    if (!evicted || evicted.id === session.id) continue;
     replaced.push(evicted);
     sessions.delete(evicted.id);
     dirty = true;
@@ -294,20 +343,116 @@ export function ensureRestoreToken(session: Session): string | null {
  * expired session can never be revived through its token. Returns null for
  * unknown, malformed, or pre-restore-token rows.
  */
-export function findSessionByRestoreToken(token: string): Session | null {
+export interface RestoreTokenMatch {
+  session: Session;
+  /** True when the presented token is the session's current restore token
+   * (safe to rotate); false when it matched the previous token inside the
+   * post-rotation grace window (do not rotate again). */
+  current: boolean;
+}
+
+/** How long the previous restore token stays valid after a rotation. */
+export const PREV_RESTORE_TOKEN_GRACE_MS = 60_000;
+
+function restoreHashEquals(expected: Buffer, storedHex: string | undefined): boolean {
+  // Runtime guard beyond the type: persisted rows are JSON-cast, so a
+  // non-string here must fail closed instead of throwing in Buffer.from.
+  if (typeof storedHex !== 'string' || !storedHex) return false;
+  const stored = Buffer.from(storedHex, 'hex');
+  if (stored.length !== expected.length) return false;
+  return crypto.timingSafeEqual(stored, expected);
+}
+
+/**
+ * Matches a raw restore token against current, then previous (grace)
+ * hashes. Runs the same TTL/pruning path as a cookie lookup, so an expired
+ * session can never be revived through its token.
+ */
+function graceSlotStatus(
+  expected: Buffer,
+  storedHex: string | undefined,
+  expiresAt: number | undefined,
+  now: number
+): 'hit' | 'expired' | 'miss' {
+  if (!storedHex) return 'miss';
+  if ((expiresAt ?? 0) <= now) return 'expired';
+  return restoreHashEquals(expected, storedHex) ? 'hit' : 'miss';
+}
+
+export function matchRestoreToken(token: string): RestoreTokenMatch | null {
   if (typeof token !== 'string' || !token || token.length > MAX_RESTORE_TOKEN_LENGTH) {
     return null;
   }
   const expected = Buffer.from(hashRestoreToken(token), 'hex');
+  const now = Date.now();
   for (const [id, session] of sessions) {
-    if (!session.restoreHash) continue;
-    const stored = Buffer.from(session.restoreHash, 'hex');
-    if (stored.length !== expected.length) continue;
-    if (!crypto.timingSafeEqual(stored, expected)) continue;
-    // Also prunes an expired row and slides createdAt for active devices.
-    return getSession(id);
+    if (restoreHashEquals(expected, session.restoreHash)) {
+      const live = getSession(id);
+      return live ? { session: live, current: true } : null;
+    }
+    // Grace slots, newest first. Expired slots are dropped lazily here.
+    const prev = graceSlotStatus(expected, session.prevRestoreHash, session.prevRestoreHashExpiresAt, now);
+    if (prev === 'hit') {
+      const live = getSession(id);
+      return live ? { session: live, current: false } : null;
+    }
+    if (prev === 'expired') {
+      delete session.prevRestoreHash;
+      delete session.prevRestoreHashExpiresAt;
+      scheduleSave();
+    }
+    const prevPrev = graceSlotStatus(expected, session.prevPrevRestoreHash, session.prevPrevRestoreHashExpiresAt, now);
+    if (prevPrev === 'hit') {
+      const live = getSession(id);
+      return live ? { session: live, current: false } : null;
+    }
+    if (prevPrev === 'expired') {
+      delete session.prevPrevRestoreHash;
+      delete session.prevPrevRestoreHashExpiresAt;
+      scheduleSave();
+    }
   }
   return null;
+}
+
+export function findSessionByRestoreToken(token: string): Session | null {
+  return matchRestoreToken(token)?.session ?? null;
+}
+
+/**
+ * Rotates a session's restore token: the presented token stops working
+ * (after a short grace window for racing tabs) and a fresh raw token is
+ * returned for the client to persist. Bounds the blast radius of a leaked
+ * localStorage token — replaying it after the legitimate client has
+ * restored once hits the rotated credential.
+ */
+export function rotateRestoreToken(session: Session): string {
+  const restoreToken = crypto.randomBytes(32).toString('base64url');
+  const now = Date.now();
+  // Shift grace slots: the outgoing previous hash (if still valid) becomes
+  // the second slot with its ORIGINAL expiry, and the current hash becomes
+  // the newest previous slot. Two rapid rotations therefore strand neither
+  // the first nor the middle token inside their windows. If the previous
+  // slot already expired, the older slot has too (expiries are ordered).
+  const prevStillValid =
+    session.prevRestoreHash !== undefined && (session.prevRestoreHashExpiresAt ?? 0) > now;
+  if (prevStillValid) {
+    session.prevPrevRestoreHash = session.prevRestoreHash;
+    session.prevPrevRestoreHashExpiresAt = session.prevRestoreHashExpiresAt;
+  } else if ((session.prevPrevRestoreHashExpiresAt ?? 0) <= now) {
+    // Ordered expiries make prevPrev expired whenever prev is — but only
+    // delete it on its OWN expiry, so a disordered persisted row (or a
+    // backward clock step) can't strand a still-valid prevPrev token.
+    delete session.prevPrevRestoreHash;
+    delete session.prevPrevRestoreHashExpiresAt;
+  }
+  if (session.restoreHash) {
+    session.prevRestoreHash = session.restoreHash;
+    session.prevRestoreHashExpiresAt = now + PREV_RESTORE_TOKEN_GRACE_MS;
+  }
+  session.restoreHash = hashRestoreToken(restoreToken);
+  scheduleSave();
+  return restoreToken;
 }
 
 export function deleteSession(id: string): void {
@@ -338,7 +483,11 @@ export function parseCookies(header: string | undefined): Record<string, string>
     if (idx === -1) continue;
     const name = part.slice(0, idx).trim();
     const value = part.slice(idx + 1).trim();
-    if (name) {
+    // First occurrence wins: browsers send longer-path cookies first, so
+    // after a BASE_PATH cookie migration the fresh Path=<base> cookie must
+    // shadow any stale Path=/ cookie of the same name. (Last-wins let the
+    // stale root cookie overwrite the fresh one → 401 loop after login.)
+    if (name && !(name in cookies)) {
       try {
         cookies[name] = decodeURIComponent(value);
       } catch {
@@ -349,13 +498,18 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return cookies;
 }
 
-/** Clearing needs the same identity attributes but no maxAge/expires. */
+/**
+ * Clearing needs the same identity attributes but no maxAge/expires.
+ * Path is the subpath base so the cookie is scoped to this Siren instance
+ * under BASE_PATH hosting instead of leaking to every app on the host
+ * (and to collide with a second Siren instance on the same host).
+ */
 export function cookieClearOptions(secure: boolean) {
   return {
     httpOnly: true,
     sameSite: 'lax' as const,
     secure,
-    path: '/',
+    path: getBasePath(),
   };
 }
 

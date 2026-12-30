@@ -6,7 +6,8 @@ web app (Docker) from this one repo.
 
 ## Download
 
-Installers are built on every `v*` tag — see [Releases](../../releases):
+Installers are built on every `vX.Y.Z` tag matching `package.json` — see
+[Releases](../../releases):
 
 | Windows | macOS | Linux |
 | ------- | ----- | ----- |
@@ -24,6 +25,8 @@ right-click → Open, or allow it under Privacy & Security.
   artists and artwork settle).
 
 ## Development
+
+Requires Node **22.12+** (the floor is Electron 43's; CI and Docker use 22).
 
 ```bash
 npm install
@@ -47,7 +50,9 @@ docker compose pull && docker compose up -d   # serves http://localhost:8080
 npm run build:web && npm run start:web        # local non-Docker equivalent
 ```
 
-- The `latest` image is built and pushed by GitHub Actions on every `v*` tag.
+- The `latest` image is built and pushed by GitHub Actions on every well-formed
+  `vX.Y.Z` tag (matching `package.json`)
+  (or by a manual workflow run from `main`, which publishes `:latest` only).
   To pin a release, change `:latest` to a version tag from one of those releases.
 - On the first publish, the GHCR package may be private. Set it to public in
   the package settings, or run `docker login ghcr.io` before pulling.
@@ -55,7 +60,10 @@ npm run build:web && npm run start:web        # local non-Docker equivalent
   `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 - Logins persist in a `siren-data` volume (`/data` in the container). Copy the
   top-level `volumes:` entry along with the service.
-- Behind a TLS proxy, set `TRUST_PROXY=1`.
+- Behind a TLS proxy, set `TRUST_PROXY=1` (to your real hop count). The proxy
+  must preserve the public `Host` or send `X-Forwarded-Host` with the public
+  authority — a Host-rewriting proxy that does neither (e.g. nginx defaults)
+  makes every browser mutation fail the CSRF origin check.
 - Never set `SIREN_TOKEN` here — it's Electron-only and would block every
   browser request.
 
@@ -104,8 +112,10 @@ Dev stays root-only; subpath is for prod builds.
 
 - Tokens on disk are plaintext (`sessions.json`). Keychain support needs a
   native dependency, so it's deferred.
-- URL blocklists match hostnames, not resolved IPs.
-- Closing the window quits the app, even on macOS.
+- Jellyfin hostnames are DNS-resolved and re-checked against link-local /
+  unspecified addresses on login and every proxy request (5s clean-result
+  cache), but resolution errors fail open and a short resolve→connect
+  rebinding window remains.
 - Builds are unsigned (see above).
 
 ## Layout

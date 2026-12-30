@@ -17,6 +17,41 @@ export const reportClient = axios.create({
   withCredentials: true,
 });
 
+/**
+ * Single-flight restore: when the session cookie expires, many in-flight
+ * requests 401 at once. Trading the restore token per-request races the
+ * server's per-restore rotation — losers would present an already-rotated
+ * (grace-window) token and, worse, the winner's rotated replacement was
+ * discarded, breaking the next silent restore. Share one in-flight
+ * promise and persist any rotated token exactly once.
+ */
+// Keyed by token: a caller presenting a NEW token (after re-login) must
+// not join a stale flight started with the old token.
+let restoreInFlight: { token: string; promise: Promise<void> } | null = null;
+function restoreSessionOnce(token: string): Promise<void> {
+  if (!restoreInFlight || restoreInFlight.token !== token) {
+    const holder: { token: string; promise: Promise<void> } = {
+      token,
+      promise: Promise.resolve(),
+    };
+    holder.promise = (async () => {
+      const res = await apiClient.post<{ restoreToken?: string }>('/auth/restore', { token });
+      const rotated = res.data?.restoreToken;
+      // Persist only if the presented token is still the store's token: a
+      // logout (or re-login) that landed while this restore was in flight
+      // must not have a just-rotated credential written back over the
+      // cleared/replaced state.
+      if (typeof rotated === 'string' && rotated && useAuthStore.getState().restoreToken === token) {
+        useAuthStore.getState().setRestoreToken(rotated);
+      }
+    })().finally(() => {
+      if (restoreInFlight === holder) restoreInFlight = null;
+    });
+    restoreInFlight = holder;
+  }
+  return restoreInFlight.promise;
+}
+
 // Response interceptor: handle 401 by deleting the server session, clearing
 // local state, and redirecting to login.
 //
@@ -67,13 +102,16 @@ apiClient.interceptors.response.use(
       // before forcing a re-login. The flag stops a retry loop when the
       // restored cookie still gets rejected (revoked token, server reset).
       const restoreToken = useAuthStore.getState().restoreToken;
+      const capturedUserId = useAuthStore.getState().userId;
       const config = error.config as
         | (typeof error.config & { _sirenRestored?: boolean })
         | undefined;
+      let restoreSucceeded = false;
       if (restoreToken && config && !config._sirenRestored) {
         config._sirenRestored = true;
         try {
-          await apiClient.post('/auth/restore', { token: restoreToken });
+          await restoreSessionOnce(restoreToken);
+          restoreSucceeded = true;
           return apiClient.request(config);
         } catch (restoreError) {
           // Only a definitive 401 means the token is dead. A network failure
@@ -85,13 +123,37 @@ apiClient.interceptors.response.use(
           // Invalid/expired token — fall through to a full logout.
         }
       }
+      // Freshness check: if a logout+re-login changed the identity while
+      // the restore was in flight, this stale 401 must not wipe the new
+      // session — reject the original error and let the new session's
+      // own requests proceed.
+      {
+        const now = useAuthStore.getState();
+        // Our OWN successful restore may have rotated+persisted the token
+        // during flight — that change is expected and must not trip this.
+        // Any other identity/token change came from a concurrent
+        // logout+re-login and wins over this stale continuation.
+        const identityChanged =
+          (now.user !== null && now.userId !== capturedUserId) ||
+          (!restoreSucceeded && now.restoreToken !== restoreToken);
+        if (identityChanged) return Promise.reject(error);
+      }
+      // Store logout FIRST: its clearQueue fires the Jellyfin Stopped
+      // report while the session cookie still works; deleting the session
+      // first made that report 401 silently. The report is fire-and-forget,
+      // so it races the reload below (beforeunload beacon is the backstop
+      // when the session is still started at unload).
+      useAuthStore.getState().logout();
       try {
         await apiClient.post('/auth/logout');
       } catch {
         // Best effort — the session also expires via TTL.
       }
-      useAuthStore.getState().logout();
-      window.location.href = withBase('/login');
+      // Only reload if STILL logged out: a fast re-login during the await
+      // above must not be clobbered by this stale continuation.
+      if (!useAuthStore.getState().user) {
+        window.location.href = withBase('/login');
+      }
     }
     return Promise.reject(error);
   }

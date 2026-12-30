@@ -57,7 +57,12 @@ app.whenReady().then(async () => {
     show: false,
     width: 320,
     height: 320,
-    webPreferences: { offscreen: true },
+    webPreferences: {
+      offscreen: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
   });
 
   const svgBase64 = fs.readFileSync(svgPath).toString('base64');
@@ -105,4 +110,7 @@ app.whenReady().then(async () => {
       `cornerAlpha=${result.cornerAlpha} (0 = fully transparent ✓)`
   );
   app.exit(result.cornerAlpha === 0 ? 0 : 1);
+}).catch((err) => {
+  console.error('[gen-icon] failed:', err);
+  app.exit(1);
 });

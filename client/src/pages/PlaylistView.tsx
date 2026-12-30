@@ -35,8 +35,8 @@ export default function PlaylistView() {
   const { id } = useParams<{ id: string }>();
   const userId = useAuthStore((state) => state.userId);
   const playQueue = usePlayerStore((state) => state.playQueue);
+  const playQueueAt = usePlayerStore((state) => state.playQueueAt);
   const playShuffled = usePlayerStore((state) => state.playShuffled);
-  const playSingle = usePlayerStore((state) => state.playSingle);
   const currentIndex = usePlayerStore((state) => state.currentIndex);
   const queue = usePlayerStore((state) => state.queue);
   const navigate = useNavigate();
@@ -54,7 +54,7 @@ export default function PlaylistView() {
     };
   }, [deleteStep]);
 
-  const { data: playlist } = useQuery({
+  const { data: playlist, isError: playlistIsError } = useQuery({
     queryKey: ['playlist', userId, id],
     queryFn: () => getItem(userId, id!),
     enabled: !!userId && !!id,
@@ -80,12 +80,24 @@ export default function PlaylistView() {
 
   function handlePlayTrack(index: number) {
     if (tracks) {
-      playSingle(tracks[index]);
+      // Index-anchored (not playTrack's find-by-Id) so a playlist containing
+      // the same song twice starts at the clicked entry, Next continues
+      // through the playlist rather than the stale previous queue, and the
+      // clicked track still plays first when shuffle is on.
+      playQueueAt(tracks, index);
     }
   }
 
+  // In-flight guards: rapid double-clicks must not fire concurrent
+  // mutations whose loser 404s into a spurious error toast after success.
+  const removingRef = useRef<Set<string>>(new Set());
+  const [deleting, setDeleting] = useState(false);
+
   async function handleRemoveTrack(trackId: string, entryId?: string) {
     if (!userId || !id) return;
+    const guardKey = entryId ?? trackId;
+    if (removingRef.current.has(guardKey)) return;
+    removingRef.current.add(guardKey);
     try {
       const entryIds = entryId ? [entryId] : [trackId];
       await removeTracksFromPlaylist(userId, id, entryIds);
@@ -94,11 +106,14 @@ export default function PlaylistView() {
     } catch (error) {
       console.error('Failed to remove track from playlist', error);
       toast.error('Could not remove song from playlist');
+    } finally {
+      removingRef.current.delete(guardKey);
     }
   }
 
   async function handleDeletePlaylist() {
-    if (!id || !userId || deleteStep < 2) return;
+    if (!id || !userId || deleteStep < 2 || deleting) return;
+    setDeleting(true);
 
     try {
       await deletePlaylist(userId, id);
@@ -122,6 +137,8 @@ export default function PlaylistView() {
         'Could not delete playlist';
       const status = err.response?.status ? ` (${err.response.status})` : '';
       toast.error(`${detail}${status}`);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -144,12 +161,16 @@ export default function PlaylistView() {
                 Playlist
               </p>
               <h1 className="text-4xl font-bold">{playlist?.Name || 'Playlist'}</h1>
+              {playlistIsError && (
+                <p className="mt-1 text-sm text-destructive">Couldn't load playlist details</p>
+              )}
               <p className="mt-2 text-sm text-muted-foreground">
                 {tracks?.length || 0} songs
               </p>
             </div>
             <div className="flex shrink-0 items-start gap-2">
               <button
+                disabled={deleting}
                 onClick={() => {
                   if (deleteStep >= 2) {
                     void handleDeletePlaylist();
@@ -259,12 +280,21 @@ export default function PlaylistView() {
 
             return (
               <div
-                key={track.PlaylistItemId ?? track.Id}
+                key={track.PlaylistItemId ?? `${track.Id}-${index}`}
+                role="button"
+                tabIndex={0}
                 className={cn(
                   'group flex cursor-pointer items-center gap-4 rounded-md px-4 py-2 transition-colors',
                   isCurrent ? 'bg-secondary' : 'hover:bg-secondary/50'
                 )}
                 onClick={() => handlePlayTrack(index)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || e.repeat) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handlePlayTrack(index);
+                  }
+                }}
               >
                 <span className={cn('w-8 text-center text-sm tabular-nums', isCurrent ? 'text-primary' : 'text-muted-foreground')}>
                   {isCurrent ? (
@@ -304,14 +334,21 @@ export default function PlaylistView() {
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <button
-                        className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-secondary hover:text-foreground group-hover:opacity-100"
+                        className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-secondary hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
                         onClick={(e) => e.stopPropagation()}
                         title="More options"
+                        aria-label="More options"
                       >
                         <MoreHorizontal className="h-4 w-4" />
                       </button>
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
+                    <DropdownMenuContent
+                      align="end"
+                      // Portal clicks bubble through the React tree to the
+                      // row's onClick — stop them so menu interactions
+                      // (label, separator) never start the track.
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <DropdownMenuLabel className="max-w-48 truncate">{track.Name}</DropdownMenuLabel>
                       <DropdownMenuSeparator />
                       <DropdownMenuItem

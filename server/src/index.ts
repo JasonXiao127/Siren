@@ -37,3 +37,27 @@ function shutdown(): void {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('exit', () => flushSessions());
+
+// Crash guards mirroring child.ts: never keep serving possibly-corrupt
+// in-memory state. Flush what we can, then exit non-zero and let the
+// supervisor (Docker restart policy / systemd) bring up a clean process.
+// Express 4 does not catch async throws, so an unhandled rejection here
+// would otherwise terminate the process with no session flush at all.
+process.on('uncaughtException', (err) => {
+  console.error('[siren] Uncaught exception, exiting for restart:', err);
+  try {
+    flushSessions();
+  } catch {
+    // best effort
+  }
+  process.exit(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[siren] Unhandled rejection, exiting for restart:', reason);
+  try {
+    flushSessions();
+  } catch {
+    // best effort
+  }
+  process.exit(1);
+});
